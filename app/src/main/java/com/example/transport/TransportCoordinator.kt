@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,6 +88,52 @@ class TransportCoordinator(private val context: Context) {
 
     private var lastRemoteDpad: DpadDirection = DpadDirection.NEUTRAL
     private var lastRemoteMask: Int = 0
+    private var serviceStarted = false
+
+    init {
+        scope.launch {
+            combine(
+                bluetoothState,
+                companionState,
+                bridgeState,
+                tvRemoteState
+            ) { bt, comp, bridge, remote ->
+                resolveActiveServiceLabel(bt, comp, bridge, remote)
+            }.collect { label ->
+                if (label != null) {
+                    serviceStarted = true
+                    ControllerSessionService.start(context, label)
+                } else if (serviceStarted) {
+                    val anyChecking = bluetoothState.value is TransportConnectionState.Checking ||
+                        companionState.value is TransportConnectionState.Checking ||
+                        bridgeState.value is TransportConnectionState.Checking ||
+                        tvRemoteState.value is TransportConnectionState.Checking
+                    if (!anyChecking) {
+                        serviceStarted = false
+                        ControllerSessionService.stop(context)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveActiveServiceLabel(
+        bt: TransportConnectionState,
+        comp: TransportConnectionState,
+        bridge: TransportConnectionState,
+        remote: TransportConnectionState
+    ): String? {
+        return when {
+            bt is TransportConnectionState.Connected -> "Gamepad connected to ${bt.peerName}"
+            remote is TransportConnectionState.Connected -> "Wi-Fi TV Remote connected to ${remote.peerName}"
+            bridge is TransportConnectionState.Connected -> "TV Browser Bridge connected (${bridge.activeClientCount})"
+            comp is TransportConnectionState.Connected -> "Wi-Fi Game Companion connected to ${comp.peerName}"
+            bt is TransportConnectionState.WaitingForPeer -> "Gamepad HID ready for TV pairing"
+            bridge is TransportConnectionState.WaitingForPeer -> "TV Browser Bridge active at ${bridge.endpointInfo}"
+            remote is TransportConnectionState.PairingRequired -> "Pairing Wi-Fi TV Remote with ${remote.targetName}"
+            else -> null
+        }
+    }
 
     fun refreshEnvironment(): List<CompatibilityCheckItem> {
         val btStatus = bluetoothEngine.refreshCapabilities()
@@ -226,6 +273,10 @@ class TransportCoordinator(private val context: Context) {
         wifiCompanion.release()
         browserBridge.release()
         tvRemote.release()
+        if (serviceStarted) {
+            serviceStarted = false
+            ControllerSessionService.stop(context)
+        }
         scope.cancel()
     }
 }

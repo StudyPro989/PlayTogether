@@ -19,11 +19,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowLeft
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Search
@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -459,6 +460,13 @@ private fun TvRemoteTab(
 
     var manualIp by remember(initialHost) { mutableStateOf(initialHost) }
     var pinInput by remember { mutableStateOf("") }
+    val isConnecting = remoteState is TransportConnectionState.Checking
+
+    LaunchedEffect(remoteState) {
+        if (remoteState is TransportConnectionState.PairingRequired) {
+            pinInput = ""
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -511,10 +519,11 @@ private fun TvRemoteTab(
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
                     onClick = { viewModel.connectTvRemote(manualIp, manualIp) },
+                    enabled = !isConnecting,
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tv_remote_connect_button"),
                     colors = ButtonDefaults.buttonColors(containerColor = ext.electricBlue)
                 ) {
-                    Text("Connect / Pair Remote")
+                    Text(if (isConnecting) "Connecting..." else "Connect / Pair Remote")
                 }
             }
         }
@@ -523,8 +532,10 @@ private fun TvRemoteTab(
             items(discoveredTvs) { tv ->
                 NeonGamingCard(
                     onClick = {
-                        manualIp = tv.host
-                        viewModel.connectTvRemote(tv.host, tv.serviceName)
+                        if (!isConnecting) {
+                            manualIp = tv.host
+                            viewModel.connectTvRemote(tv.host, tv.serviceName)
+                        }
                     }
                 ) {
                     Row(
@@ -551,14 +562,18 @@ private fun TvRemoteTab(
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedTextField(
                             value = pinInput,
-                            onValueChange = { pinInput = it.uppercase().take(6) },
+                            onValueChange = { raw ->
+                                pinInput = raw.uppercase().filter { ch -> ch in '0'..'9' || ch in 'A'..'F' }.take(6)
+                            },
                             label = { Text("6-character TV code (Hex)") },
+                            supportingText = { Text("${pinInput.length}/6 hex characters") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("tv_remote_pin_input")
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(
                             onClick = { viewModel.submitTvRemotePin(pinInput) },
+                            enabled = pinInput.length == 6,
                             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tv_remote_submit_pin_button")
                         ) {
                             Text("Verify Pairing Code")
@@ -597,7 +612,7 @@ private fun TvRemoteTab(
                                         onClick = { viewModel.sendTvRemoteKey(TvRemoteKey.DPAD_LEFT) },
                                         modifier = Modifier.size(64.dp)
                                     ) {
-                                        Icon(Icons.Default.KeyboardArrowLeft, contentDescription = "Left")
+                                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Left")
                                     }
                                     Button(
                                         onClick = { viewModel.sendTvRemoteKey(TvRemoteKey.DPAD_CENTER) },
@@ -610,7 +625,7 @@ private fun TvRemoteTab(
                                         onClick = { viewModel.sendTvRemoteKey(TvRemoteKey.DPAD_RIGHT) },
                                         modifier = Modifier.size(64.dp)
                                     ) {
-                                        Icon(Icons.Default.KeyboardArrowRight, contentDescription = "Right")
+                                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Right")
                                     }
                                 }
                                 Button(

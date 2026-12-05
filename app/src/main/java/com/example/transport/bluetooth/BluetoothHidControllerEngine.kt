@@ -18,7 +18,6 @@ import androidx.core.content.ContextCompat
 import com.example.data.model.ControllerInputState
 import com.example.data.model.TransportConnectionState
 import com.example.data.model.TransportType
-import com.example.transport.ControllerSessionService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -250,13 +249,11 @@ class BluetoothHidControllerEngine(
                     peerName = peerName,
                     detail = "Bluetooth HID Gamepad connected"
                 )
-                ControllerSessionService.start(context, "Gamepad connected to $peerName")
             } else {
                 _connectionState.value = TransportConnectionState.WaitingForPeer(
                     detail = "Gamepad HID profile active. Pair with your phone from your TV's Bluetooth settings.",
                     endpointInfo = status.adapterName.ifBlank { "This Phone" }
                 )
-                ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
             }
             return
         }
@@ -342,7 +339,6 @@ class BluetoothHidControllerEngine(
                 connectedHost = null
                 _hardwareStatus.value = _hardwareStatus.value.copy(hidRegistered = false)
                 _connectionState.value = TransportConnectionState.Idle
-                ControllerSessionService.stop(context)
                 onLog("BluetoothHID", "Bluetooth HID service disconnected.", true)
             }
         }
@@ -393,14 +389,12 @@ class BluetoothHidControllerEngine(
                         activeClientCount = 1,
                         isFullGamepad = true
                     )
-                    ControllerSessionService.start(context, "Gamepad connected to $name")
                     onLog("BluetoothHID", "Detected active HID connection to $name.", false)
                 } else {
                     _connectionState.value = TransportConnectionState.WaitingForPeer(
                         detail = "Gamepad HID ready. Make phone discoverable and pair from TV Bluetooth settings.",
                         endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
                     )
-                    ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
                 }
             } else {
                 connectedHost = null
@@ -408,7 +402,6 @@ class BluetoothHidControllerEngine(
                     message = "Bluetooth HID gamepad profile unregistered.",
                     recoveryHint = "Tap Enable Gamepad Mode to re-register."
                 )
-                ControllerSessionService.stop(context)
                 onLog("BluetoothHID", "HID app unregistered.", true)
             }
         }
@@ -427,7 +420,6 @@ class BluetoothHidControllerEngine(
                         activeClientCount = 1,
                         isFullGamepad = true
                     )
-                    ControllerSessionService.start(context, "Gamepad connected to $deviceName")
                     onLog("BluetoothHID", "Connected to TV host: $deviceName", false)
 
                     // Send one neutral report shortly after L2CAP finishes settling so TV InputManager registers all axes
@@ -458,9 +450,6 @@ class BluetoothHidControllerEngine(
                             detail = detailMsg,
                             endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
                         )
-                        if (_hardwareStatus.value.hidRegistered) {
-                            ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
-                        }
                     }
                     onLog(
                         "BluetoothHID",
@@ -625,7 +614,6 @@ class BluetoothHidControllerEngine(
         probeTimeoutJob?.cancel()
         initialReportJob?.cancel()
         sendNeutralZeroReport()
-        ControllerSessionService.stop(context)
         if (receiverRegistered) {
             runCatching { context.unregisterReceiver(bluetoothReceiver) }
             receiverRegistered = false

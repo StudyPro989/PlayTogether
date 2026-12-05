@@ -1,6 +1,8 @@
 package com.example.transport.wifi
 
 import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.util.Base64
 import com.example.data.model.ControllerButtonBit
 import com.example.data.model.ControllerInputState
@@ -50,6 +52,7 @@ class BrowserBridgeServer(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private var keepAliveJob: Job? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val wsClients = ConcurrentHashMap<String, OutputStream>()
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
@@ -87,6 +90,7 @@ class BrowserBridgeServer(
                 val url = "http://$localIp:$port"
                 _hostedUrl.value = url
                 _connectedClients.value = 0
+                acquireWifiLock()
                 _connectionState.value = TransportConnectionState.WaitingForPeer(
                     detail = "Browser Bridge active. Open this URL in your TV's web browser (browser acts as receiver for web games only).",
                     endpointInfo = url
@@ -226,6 +230,10 @@ class BrowserBridgeServer(
                         }
                     }
                 }
+            } else if (requestLine.startsWith("GET /favicon.ico")) {
+                output.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                output.flush()
+                socket.close()
             } else if (requestLine.startsWith("GET")) {
                 val html = buildReceiverHtml().toByteArray(Charsets.UTF_8)
                 val response = buildString {
@@ -373,9 +381,34 @@ class BrowserBridgeServer(
         wsClients.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
+        releaseWifiLock()
         _hostedUrl.value = null
         _connectedClients.value = 0
         _connectionState.value = TransportConnectionState.Idle
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiMgr?.createWifiLock(mode, "playtogether_browser_bridge_lock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     fun release() {

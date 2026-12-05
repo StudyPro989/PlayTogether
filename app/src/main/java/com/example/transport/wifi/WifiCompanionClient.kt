@@ -29,6 +29,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
@@ -62,6 +63,7 @@ class WifiCompanionClient(
     private val discoveryListeners = mutableListOf<NsdManager.DiscoveryListener>()
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     fun startDiscovery() {
         if (!DeviceCapabilityChecker.isWifiConnected(context)) {
@@ -146,7 +148,8 @@ class WifiCompanionClient(
                     object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                         override fun onServiceUpdated(info: NsdServiceInfo) {
-                            val host = info.hostAddresses.firstOrNull { !it.isLoopbackAddress }?.hostAddress ?: return
+                            val addrs = info.hostAddresses.filter { !it.isLoopbackAddress }
+                            val host = (addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull())?.hostAddress ?: return
                             addDiscoveredEndpoint(info.serviceName, serviceType, host, info.port)
                             runCatching { nsdManager?.unregisterServiceInfoCallback(this) }
                         }
@@ -211,6 +214,7 @@ class WifiCompanionClient(
         val request = Request.Builder().url(url).build()
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                acquireWifiLock()
                 _connectionState.value = TransportConnectionState.Connected(
                     transport = TransportType.WIFI_GAME_COMPANION,
                     peerName = "$host:$port",
@@ -223,12 +227,14 @@ class WifiCompanionClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 this@WifiCompanionClient.webSocket = null
+                releaseWifiLock()
                 _connectionState.value = TransportConnectionState.Idle
                 onLog("WiFiCompanion", "WebSocket closed ($code): $reason", false)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 this@WifiCompanionClient.webSocket = null
+                releaseWifiLock()
                 _connectionState.value = TransportConnectionState.Error(
                     message = "No compatible companion endpoint responded at $host:$port.",
                     recoveryHint = "Verify the game supports network controller input and is listening on $host:$port."
@@ -247,6 +253,7 @@ class WifiCompanionClient(
                 udpTargetAddress = addr
                 udpTargetPort = port
                 udpSocket = sock
+                acquireWifiLock()
                 _connectionState.value = TransportConnectionState.Connected(
                     transport = TransportType.WIFI_GAME_COMPANION,
                     peerName = "$host:$port (UDP)",
@@ -299,12 +306,37 @@ class WifiCompanionClient(
         runCatching { udpSocket?.close() }
         udpSocket = null
         udpTargetAddress = null
+        releaseWifiLock()
         _connectionState.value = TransportConnectionState.Idle
     }
 
     fun release() {
         stopDiscovery()
         disconnect()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiMgr?.createWifiLock(mode, "playtogether_companion_lock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     private fun buildInputJson(

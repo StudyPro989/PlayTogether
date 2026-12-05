@@ -25,6 +25,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.math.BigInteger
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -37,6 +38,7 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.util.Date
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -82,6 +84,8 @@ class AndroidTvRemoteClient(
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    private var connectJob: Job? = null
+    private var pairingJob: Job? = null
     private var pairingSocket: SSLSocket? = null
     private var pairingServerCert: X509Certificate? = null
     private var pendingHost: String = ""
@@ -90,6 +94,9 @@ class AndroidTvRemoteClient(
     private var remoteSocket: SSLSocket? = null
     private var remoteOut: OutputStream? = null
     private var remoteReadJob: Job? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val sessionGeneration = AtomicInteger(0)
+    private val remoteWriteLock = Any()
 
     fun startDiscovery() {
         if (!DeviceCapabilityChecker.isWifiConnected(context)) {
@@ -157,7 +164,8 @@ class AndroidTvRemoteClient(
                     object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            val host = resolved.hostAddresses.firstOrNull { !it.isLoopbackAddress }?.hostAddress ?: return
+                            val addrs = resolved.hostAddresses.filter { !it.isLoopbackAddress }
+                            val host = (addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull())?.hostAddress ?: return
                             addTv(resolved.serviceName, host, resolved.port)
                             runCatching { nsdManager?.unregisterServiceInfoCallback(this) }
                         }
@@ -171,7 +179,7 @@ class AndroidTvRemoteClient(
                 nsdManager?.resolveService(info, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val host = resolved.host?.hostAddress ?: return
+                        val host = resolved.host?.takeUnless { it.isLoopbackAddress }?.hostAddress ?: return
                         addTv(resolved.serviceName, host, resolved.port)
                     }
                 })
@@ -197,29 +205,37 @@ class AndroidTvRemoteClient(
             )
             return
         }
-        disconnect()
+        val myGeneration = disconnectInternal(resetStateToIdle = false)
         pendingHost = cleanHost
-        pendingName = tvName
-        _connectionState.value = TransportConnectionState.Checking("Connecting to $tvName ($cleanHost)...")
+        pendingName = tvName.ifBlank { cleanHost }
+        _connectionState.value = TransportConnectionState.Checking("Connecting to $pendingName ($cleanHost)...")
 
-        scope.launch(Dispatchers.IO) {
+        connectJob = scope.launch(Dispatchers.IO) {
             // Try direct remote session on port 6466 first if already trusted
-            if (tryOpenRemoteSession(cleanHost, tvName)) {
+            if (tryOpenRemoteSession(cleanHost, pendingName, myGeneration)) {
                 return@launch
             }
+            if (sessionGeneration.get() != myGeneration) return@launch
             // Otherwise initiate pairing handshake on port 6467
-            startPairingSession(cleanHost, tvName)
+            startPairingSession(cleanHost, pendingName, myGeneration)
         }
     }
 
-    private fun startPairingSession(host: String, tvName: String) {
+    private fun startPairingSession(host: String, tvName: String, myGeneration: Int) {
         try {
             val ssl = createSslContext()
             val socket = ssl.socketFactory.createSocket() as SSLSocket
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.connect(InetSocketAddress(host, 6467), 5000)
             socket.startHandshake()
+            socket.soTimeout = 10_000
             val peerCert = socket.session.peerCertificates.firstOrNull() as? X509Certificate
                 ?: throw IllegalStateException("TV did not provide TLS certificate")
+            if (sessionGeneration.get() != myGeneration) {
+                runCatching { socket.close() }
+                return
+            }
             pairingSocket = socket
             pairingServerCert = peerCert
 
@@ -232,7 +248,12 @@ class AndroidTvRemoteClient(
                 inner = encodeStringField(1, "playtogether") + encodeStringField(2, "PlayTogether Phone")
             )
             writeVarintFrame(out, pairingReq)
-            readVarintFrame(input) // PairingRequestAck
+            val reqAck = readVarintFrame(input)
+                ?: throw IllegalStateException("TV closed pairing channel after PairingRequest")
+            val reqStatus = parseFirstVarintField(reqAck, 2)
+            if (reqStatus != null && reqStatus != 200) {
+                throw IllegalStateException("TV rejected PairingRequest (status=$reqStatus)")
+            }
 
             // PairingOption (inputEncodings=[{type=3(HEX), symbolLength=6}], preferredRole=1)
             val encoding = encodeVarintField(1, 3) + encodeVarintField(2, 6)
@@ -241,7 +262,12 @@ class AndroidTvRemoteClient(
                 inner = encodeBytesField(1, encoding) + encodeVarintField(3, 1)
             )
             writeVarintFrame(out, pairingOpt)
-            readVarintFrame(input) // PairingOption
+            val optAck = readVarintFrame(input)
+                ?: throw IllegalStateException("TV closed pairing channel after PairingOption")
+            val optStatus = parseFirstVarintField(optAck, 2)
+            if (optStatus != null && optStatus != 200) {
+                throw IllegalStateException("TV rejected PairingOption (status=$optStatus)")
+            }
 
             // PairingConfiguration (encoding={type=3, symbolLength=6}, clientRole=1)
             val pairingCfg = buildPairingMessage(
@@ -249,7 +275,20 @@ class AndroidTvRemoteClient(
                 inner = encodeBytesField(1, encoding) + encodeVarintField(2, 1)
             )
             writeVarintFrame(out, pairingCfg)
-            readVarintFrame(input) // PairingConfigurationAck -> TV now shows 6-char hex PIN
+            val cfgAck = readVarintFrame(input)
+                ?: throw IllegalStateException("TV closed pairing channel after PairingConfiguration")
+            val cfgStatus = parseFirstVarintField(cfgAck, 2)
+            if (cfgStatus != null && cfgStatus != 200) {
+                throw IllegalStateException("TV rejected PairingConfiguration (status=$cfgStatus)")
+            }
+
+            // Allow idle wait while the user reads the 6-character code on the TV screen
+            socket.soTimeout = 0
+
+            if (sessionGeneration.get() != myGeneration) {
+                closePairingSocket()
+                return
+            }
 
             _connectionState.value = TransportConnectionState.PairingRequired(
                 targetName = tvName,
@@ -258,6 +297,7 @@ class AndroidTvRemoteClient(
             )
             onLog("TvRemoteV2", "PIN prompt active on $tvName ($host:6467)", false)
         } catch (t: Throwable) {
+            if (sessionGeneration.get() != myGeneration) return
             closePairingSocket()
             _connectionState.value = TransportConnectionState.Error(
                 message = "Could not connect to Android TV Remote service at $host.",
@@ -277,7 +317,9 @@ class AndroidTvRemoteClient(
             return
         }
 
-        scope.launch(Dispatchers.IO) {
+        val myGeneration = sessionGeneration.get()
+        pairingJob?.cancel()
+        pairingJob = scope.launch(Dispatchers.IO) {
             try {
                 val sock = pairingSocket ?: throw IllegalStateException("Pairing socket closed")
                 val serverCert = pairingServerCert ?: throw IllegalStateException("Missing TV cert")
@@ -296,22 +338,37 @@ class AndroidTvRemoteClient(
                 digest.update(pinBytes, 2, pinBytes.size - 2)
                 val secret = digest.digest()
 
+                sock.soTimeout = 10_000
                 val pairingSecretMsg = buildPairingMessage(
                     fieldTag = 40, // pairingSecret
                     inner = encodeBytesField(1, secret)
                 )
                 writeVarintFrame(sock.outputStream, pairingSecretMsg)
-                readVarintFrame(sock.inputStream) // PairingSecretAck
+                val secretAck = readVarintFrame(sock.inputStream)
+                    ?: throw IllegalStateException("TV closed pairing channel without PairingSecretAck")
+                val ackStatus = parseFirstVarintField(secretAck, 2)
+                if (ackStatus != null && ackStatus != 200) {
+                    throw IllegalStateException("TV rejected pairing code (status=$ackStatus)")
+                }
                 closePairingSocket()
+                if (sessionGeneration.get() != myGeneration) return@launch
 
                 onLog("TvRemoteV2", "Pairing secret accepted. Opening remote control session...", false)
-                if (!tryOpenRemoteSession(pendingHost, pendingName)) {
+                delay(350)
+                if (sessionGeneration.get() != myGeneration) return@launch
+                var opened = tryOpenRemoteSession(pendingHost, pendingName, myGeneration)
+                if (!opened && sessionGeneration.get() == myGeneration) {
+                    delay(500)
+                    opened = tryOpenRemoteSession(pendingHost, pendingName, myGeneration)
+                }
+                if (!opened && sessionGeneration.get() == myGeneration) {
                     _connectionState.value = TransportConnectionState.Error(
                         message = "Pairing succeeded, but remote session port 6466 did not open.",
                         recoveryHint = "Try tapping the TV again to connect."
                     )
                 }
             } catch (t: Throwable) {
+                if (sessionGeneration.get() != myGeneration) return@launch
                 closePairingSocket()
                 _connectionState.value = TransportConnectionState.Error(
                     message = "Pairing failed: invalid PIN or TV rejected connection.",
@@ -322,7 +379,7 @@ class AndroidTvRemoteClient(
         }
     }
 
-    private fun tryOpenRemoteSession(host: String, tvName: String): Boolean {
+    private fun tryOpenRemoteSession(host: String, tvName: String, myGeneration: Int): Boolean {
         return try {
             val ssl = createSslContext()
             val socket = ssl.socketFactory.createSocket() as SSLSocket
@@ -335,17 +392,20 @@ class AndroidTvRemoteClient(
             // Over TLS 1.3, unpaired TVs finish startHandshake() and immediately close port 6466
             // at the application layer; waiting for the first frame prevents "Connected" from blinking
             // and allows falling through to startPairingSession() (port 6467 PIN code).
-            socket.soTimeout = 2500
+            socket.soTimeout = 3000
 
+            val sdkRelease = Build.VERSION.RELEASE.orEmpty().ifBlank { "14" }
             val deviceInfo = encodeStringField(1, Build.MODEL) +
                 encodeStringField(2, Build.MANUFACTURER) +
                 encodeVarintField(3, 1) +
-                encodeStringField(4, "1.0") +
-                encodeStringField(5, "com.aistudio.playtogether")
+                encodeStringField(4, sdkRelease) +
+                encodeStringField(5, "com.aistudio.playtogether") +
+                encodeStringField(6, "1.0")
             val configure = encodeVarintField(1, 622) + encodeBytesField(2, deviceInfo)
             val configureMsg = encodeBytesField(1, configure)
-            synchronized(socket.outputStream) {
-                writeVarintFrame(socket.outputStream, configureMsg)
+            val outStream = socket.outputStream
+            synchronized(remoteWriteLock) {
+                writeVarintFrame(outStream, configureMsg)
             }
 
             val input = socket.inputStream
@@ -354,18 +414,31 @@ class AndroidTvRemoteClient(
             socket.soTimeout = 0
 
             val firstFields = parseProtobufFields(firstFrame)
-            var sentSetActive = false
-            if (firstFields.containsKey(1) || firstFields.containsKey(2)) {
-                val tvActiveFeatures = firstFields[2]?.let { parseFirstVarintField(it, 1) } ?: 622
-                val setActiveMsg = encodeBytesField(2, encodeVarintField(1, tvActiveFeatures))
-                synchronized(socket.outputStream) {
-                    writeVarintFrame(socket.outputStream, setActiveMsg)
+            if (firstFields.containsKey(3)) {
+                throw IllegalStateException("TV returned RemoteError during handshake (re-pairing needed)")
+            }
+
+            // Only reply with RemoteSetActive when the TV explicitly sends RemoteSetActive (field 2),
+            // never prematurely on RemoteConfigure (field 1).
+            if (firstFields.containsKey(2)) {
+                val rawActive = firstFields[2]?.let { parseFirstVarintField(it, 1) } ?: 622
+                val activeFeatures = if (rawActive == 0) 622 else rawActive
+                val setActiveMsg = encodeBytesField(2, encodeVarintField(1, activeFeatures))
+                synchronized(remoteWriteLock) {
+                    writeVarintFrame(outStream, setActiveMsg)
                 }
-                sentSetActive = true
+                onLog("TvRemoteV2", "Replied to RemoteSetActive (features=$activeFeatures).", false)
+            }
+
+            if (sessionGeneration.get() != myGeneration) {
+                runCatching { socket.close() }
+                return false
             }
 
             remoteSocket = socket
-            remoteOut = socket.outputStream
+            remoteOut = outStream
+            acquireWifiLock()
+
             _connectionState.value = TransportConnectionState.Connected(
                 transport = TransportType.WIFI_TV_REMOTE,
                 peerName = tvName,
@@ -377,20 +450,34 @@ class AndroidTvRemoteClient(
 
             remoteReadJob?.cancel()
             remoteReadJob = scope.launch(Dispatchers.IO) {
+                var unexpectedDisconnectReason: String? = null
                 try {
-                    while (isActive && !socket.isClosed) {
-                        val frame = readVarintFrame(input) ?: break
+                    while (isActive && !socket.isClosed && sessionGeneration.get() == myGeneration) {
+                        val frame = readVarintFrame(input)
+                        if (frame == null) {
+                            unexpectedDisconnectReason = "TV closed the Wi-Fi Remote session."
+                            break
+                        }
                         val fields = parseProtobufFields(frame)
 
-                        if (!sentSetActive && (fields.containsKey(1) || fields.containsKey(2))) {
-                            val activePayload = fields[2]
-                            val tvActiveFeatures = activePayload?.let { parseFirstVarintField(it, 1) } ?: 622
-                            val setActiveMsg = encodeBytesField(2, encodeVarintField(1, tvActiveFeatures))
-                            remoteOut?.let { out ->
-                                synchronized(out) { writeVarintFrame(out, setActiveMsg) }
+                        if (fields.containsKey(2)) {
+                            val rawActive = fields[2]?.let { parseFirstVarintField(it, 1) } ?: 622
+                            val activeFeatures = if (rawActive == 0) 622 else rawActive
+                            val setActiveMsg = encodeBytesField(2, encodeVarintField(1, activeFeatures))
+                            synchronized(remoteWriteLock) {
+                                writeVarintFrame(outStream, setActiveMsg)
                             }
-                            sentSetActive = true
-                            onLog("TvRemoteV2", "Completed RemoteSetActive handshake (features=$tvActiveFeatures).", false)
+                            onLog("TvRemoteV2", "Completed RemoteSetActive handshake (features=$activeFeatures).", false)
+                        }
+
+                        if (fields.containsKey(40)) {
+                            onLog("TvRemoteV2", "TV confirmed RemoteStart — session active.", false)
+                        }
+
+                        if (fields.containsKey(3)) {
+                            unexpectedDisconnectReason = "TV rejected or ended the remote control session."
+                            onLog("TvRemoteV2", "TV reported RemoteError on remote channel.", true)
+                            break
                         }
 
                         // Reply to RemotePingRequest (field 8) with RemotePingResponse (field 9, val1)
@@ -398,70 +485,130 @@ class AndroidTvRemoteClient(
                         if (pingBytes != null) {
                             val val1 = parseFirstVarintField(pingBytes, 1) ?: 0
                             val pingResponse = encodeBytesField(9, encodeVarintField(1, val1))
-                            remoteOut?.let { out ->
-                                synchronized(out) { writeVarintFrame(out, pingResponse) }
+                            synchronized(remoteWriteLock) {
+                                writeVarintFrame(outStream, pingResponse)
                             }
                         }
                     }
-                    onLog("TvRemoteV2", "Remote session closed by TV ($tvName).", true)
+                    if (sessionGeneration.get() == myGeneration) {
+                        onLog("TvRemoteV2", unexpectedDisconnectReason ?: "Remote session closed by TV ($tvName).", true)
+                    }
                 } catch (t: Throwable) {
-                    if (!socket.isClosed) {
+                    if (!socket.isClosed && sessionGeneration.get() == myGeneration) {
+                        unexpectedDisconnectReason = t.message ?: "Connection lost"
                         onLog("TvRemoteV2", "Remote session disconnected: ${t.message}", true)
                     }
                 } finally {
                     runCatching { socket.close() }
-                    if (remoteSocket === socket) {
-                        remoteSocket = null
-                        remoteOut = null
-                    }
-                    if (_connectionState.value is TransportConnectionState.Connected &&
-                        (_connectionState.value as TransportConnectionState.Connected).transport == TransportType.WIFI_TV_REMOTE
-                    ) {
-                        _connectionState.value = TransportConnectionState.Idle
+                    if (sessionGeneration.get() == myGeneration) {
+                        releaseWifiLock()
+                        if (remoteSocket === socket) {
+                            remoteSocket = null
+                            remoteOut = null
+                        }
+                        val currentState = _connectionState.value
+                        if (currentState is TransportConnectionState.Connected &&
+                            currentState.transport == TransportType.WIFI_TV_REMOTE
+                        ) {
+                            _connectionState.value = if (unexpectedDisconnectReason != null) {
+                                TransportConnectionState.Error(
+                                    message = "Disconnected from $tvName ($host).",
+                                    recoveryHint = "Keep your TV awake on the same Wi-Fi network, then tap Connect / Pair Remote to reconnect."
+                                )
+                            } else {
+                                TransportConnectionState.Idle
+                            }
+                        }
                     }
                 }
             }
             true
         } catch (t: Throwable) {
-            onLog("TvRemoteV2", "Port 6466 not paired yet on $host (${t.message}); starting PIN pairing...", false)
-            runCatching { remoteSocket?.close() }
-            remoteSocket = null
-            remoteOut = null
+            onLog("TvRemoteV2", "Port 6466 not ready on $host (${t.message}); starting PIN pairing...", false)
+            if (sessionGeneration.get() == myGeneration) {
+                runCatching { remoteSocket?.close() }
+                remoteSocket = null
+                remoteOut = null
+            }
             false
         }
     }
 
     fun sendKey(key: TvRemoteKey): Boolean {
         val out = remoteOut ?: return false
+        val myGeneration = sessionGeneration.get()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 // RemoteMessage.remoteKeyInject (field 10): keyCode=1, direction=2 (3=SHORT)
                 val keyInject = encodeVarintField(1, key.keyCode) + encodeVarintField(2, 3)
                 val frame = encodeBytesField(10, keyInject)
-                synchronized(out) {
+                synchronized(remoteWriteLock) {
                     writeVarintFrame(out, frame)
                 }
             }.onFailure {
                 onLog("TvRemoteV2", "Failed to send ${key.label}: ${it.message}", true)
-                disconnect()
+                if (sessionGeneration.get() == myGeneration) {
+                    disconnectInternal(resetStateToIdle = false)
+                    _connectionState.value = TransportConnectionState.Error(
+                        message = "Lost connection to $pendingName while sending ${key.label}.",
+                        recoveryHint = "Ensure your TV is awake on the same Wi-Fi network and reconnect."
+                    )
+                }
             }
         }
         return true
     }
 
     fun disconnect() {
+        disconnectInternal(resetStateToIdle = true)
+    }
+
+    private fun disconnectInternal(resetStateToIdle: Boolean): Int {
+        val newGen = sessionGeneration.incrementAndGet()
+        connectJob?.cancel()
+        connectJob = null
+        pairingJob?.cancel()
+        pairingJob = null
         remoteReadJob?.cancel()
         remoteReadJob = null
         closePairingSocket()
         runCatching { remoteSocket?.close() }
         remoteSocket = null
         remoteOut = null
-        _connectionState.value = TransportConnectionState.Idle
+        releaseWifiLock()
+        if (resetStateToIdle) {
+            _connectionState.value = TransportConnectionState.Idle
+        }
+        return newGen
     }
 
     fun release() {
         stopDiscovery()
         disconnect()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiMgr?.createWifiLock(mode, "playtogether_tv_remote_lock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     private fun closePairingSocket() {
@@ -497,13 +644,13 @@ class AndroidTvRemoteClient(
     }
 
     private fun readVarint(input: InputStream): Int? {
-        var result = 0
+        var result = 0L
         var shift = 0
-        while (shift < 32) {
+        while (shift < 64) {
             val b = input.read()
             if (b == -1) return null
-            result = result or ((b and 0x7F) shl shift)
-            if ((b and 0x80) == 0) return result
+            result = result or ((b.toLong() and 0x7FL) shl shift)
+            if ((b and 0x80) == 0) return result.toInt()
             shift += 7
         }
         return null
@@ -535,7 +682,8 @@ class AndroidTvRemoteClient(
         val result = mutableMapOf<Int, ByteArray>()
         var idx = 0
         while (idx < bytes.size) {
-            val (tag, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            val (tagLong, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            val tag = tagLong.toInt()
             idx = nextIdx
             val fieldNum = tag ushr 3
             val wireType = tag and 0x07
@@ -551,7 +699,8 @@ class AndroidTvRemoteClient(
                     idx += 8
                 }
                 2 -> {
-                    val (len, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    val (lenLong, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    val len = lenLong.toInt()
                     if (len < 0 || afterLen + len > bytes.size) break
                     result[fieldNum] = bytes.copyOfRange(afterLen, afterLen + len)
                     idx = afterLen + len
@@ -570,19 +719,21 @@ class AndroidTvRemoteClient(
     internal fun parseFirstVarintField(bytes: ByteArray, targetField: Int): Int? {
         var idx = 0
         while (idx < bytes.size) {
-            val (tag, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            val (tagLong, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            val tag = tagLong.toInt()
             idx = nextIdx
             val fieldNum = tag ushr 3
             val wireType = tag and 0x07
             when (wireType) {
                 0 -> {
                     val (v, afterVal) = readVarintFromBytes(bytes, idx) ?: break
-                    if (fieldNum == targetField) return v
+                    if (fieldNum == targetField) return v.toInt()
                     idx = afterVal
                 }
                 1 -> idx += 8
                 2 -> {
-                    val (len, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    val (lenLong, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    val len = lenLong.toInt()
                     if (len < 0 || afterLen + len > bytes.size) break
                     idx = afterLen + len
                 }
@@ -593,13 +744,13 @@ class AndroidTvRemoteClient(
         return null
     }
 
-    private fun readVarintFromBytes(bytes: ByteArray, startIdx: Int): Pair<Int, Int>? {
+    private fun readVarintFromBytes(bytes: ByteArray, startIdx: Int): Pair<Long, Int>? {
         var idx = startIdx
-        var result = 0
+        var result = 0L
         var shift = 0
-        while (idx < bytes.size && shift < 32) {
+        while (idx < bytes.size && shift < 64) {
             val b = bytes[idx++].toInt() and 0xFF
-            result = result or ((b and 0x7F) shl shift)
+            result = result or ((b.toLong() and 0x7FL) shl shift)
             if ((b and 0x80) == 0) return result to idx
             shift += 7
         }

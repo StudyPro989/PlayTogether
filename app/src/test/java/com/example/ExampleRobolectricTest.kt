@@ -63,4 +63,23 @@ class ExampleRobolectricTest {
         assertEquals(622, client.parseFirstVarintField(fields[2]!!, 1))
         assertEquals(42, client.parseFirstVarintField(fields[8]!!, 1))
     }
+
+    @Test
+    fun `tv remote protobuf parser handles 10-byte negative varints and RemoteError`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val client = com.example.transport.wifi.AndroidTvRemoteClient(context, scope) { _, _, _ -> }
+
+        // field 8 (RemotePingRequest { val1 = -1 encoded as 10-byte 64-bit varint }), field 3 (RemoteError {})
+        val frame = byteArrayOf(
+            0x42, 0x0B, 0x08,
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x01,
+            0x1A, 0x00
+        )
+        val fields = client.parseProtobufFields(frame)
+        assertTrue(fields.containsKey(8))
+        assertTrue(fields.containsKey(3))
+        assertEquals(-1, client.parseFirstVarintField(fields[8]!!, 1))
+    }
 }
