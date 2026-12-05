@@ -11,6 +11,7 @@ import com.example.transport.DeviceCapabilityChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +21,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
@@ -47,6 +49,7 @@ class BrowserBridgeServer(
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private var keepAliveJob: Job? = null
     private val wsClients = ConcurrentHashMap<String, OutputStream>()
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
@@ -73,8 +76,12 @@ class BrowserBridgeServer(
 
         acceptJob = scope.launch(Dispatchers.IO) {
             try {
-                val socket = runCatching { ServerSocket(preferredPort) }
-                    .getOrElse { ServerSocket(0) }
+                val socket = runCatching {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(preferredPort))
+                    }
+                }.getOrElse { ServerSocket(0) }
                 serverSocket = socket
                 val port = socket.localPort
                 val url = "http://$localIp:$port"
@@ -85,6 +92,32 @@ class BrowserBridgeServer(
                     endpointInfo = url
                 )
                 onLog("BrowserBridge", "Hosting controller bridge at $url", false)
+
+                keepAliveJob?.cancel()
+                keepAliveJob = scope.launch(Dispatchers.IO) {
+                    while (isActive && !socket.isClosed) {
+                        delay(15_000)
+                        if (wsClients.isNotEmpty()) {
+                            writeExecutor.execute {
+                                val deadClients = mutableListOf<String>()
+                                wsClients.forEach { (id, out) ->
+                                    try {
+                                        synchronized(out) {
+                                            out.write(byteArrayOf(0x89.toByte(), 0x00)) // RFC 6455 Ping
+                                            out.flush()
+                                        }
+                                    } catch (_: Throwable) {
+                                        deadClients.add(id)
+                                    }
+                                }
+                                if (deadClients.isNotEmpty()) {
+                                    deadClients.forEach { wsClients.remove(it) }
+                                    updateClientState()
+                                }
+                            }
+                        }
+                    }
+                }
 
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
@@ -106,8 +139,10 @@ class BrowserBridgeServer(
 
     private fun handleClientSocket(socket: Socket) {
         val clientId = "${socket.inetAddress?.hostAddress}:${socket.port}"
+        var wasWebSocket = false
         try {
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
             val headerBytes = readHttpHeader(input) ?: run {
@@ -141,6 +176,7 @@ class BrowserBridgeServer(
                 output.flush()
 
                 wsClients[clientId] = output
+                wasWebSocket = true
                 updateClientState()
                 onLog("BrowserBridge", "TV browser WebSocket connected: $clientId", false)
 
@@ -206,9 +242,15 @@ class BrowserBridgeServer(
             } else {
                 socket.close()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (wasWebSocket && serverSocket?.isClosed != true) {
+                onLog("BrowserBridge", "TV browser socket dropped ($clientId): ${t.message}", true)
+            }
         } finally {
             wsClients.remove(clientId)
+            if (wasWebSocket && serverSocket?.isClosed != true) {
+                onLog("BrowserBridge", "TV browser WebSocket disconnected: $clientId", false)
+            }
             runCatching { socket.close() }
             updateClientState()
         }
@@ -323,6 +365,8 @@ class BrowserBridgeServer(
     }
 
     fun stopServer() {
+        keepAliveJob?.cancel()
+        keepAliveJob = null
         acceptJob?.cancel()
         acceptJob = null
         wsClients.values.forEach { runCatching { it.close() } }

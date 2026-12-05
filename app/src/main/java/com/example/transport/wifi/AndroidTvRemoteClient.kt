@@ -326,6 +326,8 @@ class AndroidTvRemoteClient(
         return try {
             val ssl = createSslContext()
             val socket = ssl.socketFactory.createSocket() as SSLSocket
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.connect(InetSocketAddress(host, 6466), 4000)
             socket.startHandshake()
             remoteSocket = socket
@@ -338,8 +340,10 @@ class AndroidTvRemoteClient(
                 encodeStringField(4, "1.0") +
                 encodeStringField(5, "com.aistudio.playtogether")
             val configure = encodeVarintField(1, 622) + encodeBytesField(2, deviceInfo)
-            val msg = encodeBytesField(1, configure)
-            writeVarintFrame(socket.outputStream, msg)
+            val configureMsg = encodeBytesField(1, configure)
+            synchronized(socket.outputStream) {
+                writeVarintFrame(socket.outputStream, configureMsg)
+            }
 
             _connectionState.value = TransportConnectionState.Connected(
                 transport = TransportType.WIFI_TV_REMOTE,
@@ -348,24 +352,50 @@ class AndroidTvRemoteClient(
                 activeClientCount = 1,
                 isFullGamepad = false
             )
-            onLog("TvRemoteV2", "Remote session active on $tvName ($host:6466)", false)
+            onLog("TvRemoteV2", "Remote TLS session opened on $tvName ($host:6466)", false)
 
             remoteReadJob?.cancel()
             remoteReadJob = scope.launch(Dispatchers.IO) {
+                var sentSetActive = false
                 try {
                     val input = socket.inputStream
                     while (isActive && !socket.isClosed) {
                         val frame = readVarintFrame(input) ?: break
-                        // If RemotePingRequest (field 8) arrives, reply with RemotePingResponse (field 9)
-                        if (frame.isNotEmpty() && (frame[0].toInt() ushr 3) == 8) {
-                            val pingResponse = encodeBytesField(9, frame.copyOfRange(2, frame.size))
+                        val fields = parseProtobufFields(frame)
+
+                        // Reply with RemoteSetActive (field 2, active=622) once TV sends RemoteConfigure (1) or RemoteSetActive (2)
+                        if (!sentSetActive && (fields.containsKey(1) || fields.containsKey(2))) {
+                            val activePayload = fields[2]
+                            val tvActiveFeatures = activePayload?.let { parseFirstVarintField(it, 1) } ?: 622
+                            val setActiveMsg = encodeBytesField(2, encodeVarintField(1, tvActiveFeatures))
+                            remoteOut?.let { out ->
+                                synchronized(out) { writeVarintFrame(out, setActiveMsg) }
+                            }
+                            sentSetActive = true
+                            onLog("TvRemoteV2", "Completed RemoteSetActive handshake (features=$tvActiveFeatures).", false)
+                        }
+
+                        // Reply to RemotePingRequest (field 8) with RemotePingResponse (field 9, val1)
+                        val pingBytes = fields[8]
+                        if (pingBytes != null) {
+                            val val1 = parseFirstVarintField(pingBytes, 1) ?: 0
+                            val pingResponse = encodeBytesField(9, encodeVarintField(1, val1))
                             remoteOut?.let { out ->
                                 synchronized(out) { writeVarintFrame(out, pingResponse) }
                             }
                         }
                     }
-                } catch (_: Throwable) {
+                    onLog("TvRemoteV2", "Remote session closed by TV ($tvName).", true)
+                } catch (t: Throwable) {
+                    if (!socket.isClosed) {
+                        onLog("TvRemoteV2", "Remote session disconnected: ${t.message}", true)
+                    }
                 } finally {
+                    runCatching { socket.close() }
+                    if (remoteSocket === socket) {
+                        remoteSocket = null
+                        remoteOut = null
+                    }
                     if (_connectionState.value is TransportConnectionState.Connected &&
                         (_connectionState.value as TransportConnectionState.Connected).transport == TransportType.WIFI_TV_REMOTE
                     ) {
@@ -374,7 +404,8 @@ class AndroidTvRemoteClient(
                 }
             }
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            onLog("TvRemoteV2", "Failed opening port 6466 remote session on $host: ${t.message}", true)
             runCatching { remoteSocket?.close() }
             remoteSocket = null
             remoteOut = null
@@ -480,6 +511,81 @@ class AndroidTvRemoteClient(
         writeVarint(out, bytes.size)
         out.write(bytes)
         return out.toByteArray()
+    }
+
+    internal fun parseProtobufFields(bytes: ByteArray): Map<Int, ByteArray> {
+        val result = mutableMapOf<Int, ByteArray>()
+        var idx = 0
+        while (idx < bytes.size) {
+            val (tag, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            idx = nextIdx
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (wireType) {
+                0 -> {
+                    val (_, afterVal) = readVarintFromBytes(bytes, idx) ?: break
+                    result[fieldNum] = bytes.copyOfRange(idx, afterVal)
+                    idx = afterVal
+                }
+                1 -> {
+                    if (idx + 8 > bytes.size) break
+                    result[fieldNum] = bytes.copyOfRange(idx, idx + 8)
+                    idx += 8
+                }
+                2 -> {
+                    val (len, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    if (len < 0 || afterLen + len > bytes.size) break
+                    result[fieldNum] = bytes.copyOfRange(afterLen, afterLen + len)
+                    idx = afterLen + len
+                }
+                5 -> {
+                    if (idx + 4 > bytes.size) break
+                    result[fieldNum] = bytes.copyOfRange(idx, idx + 4)
+                    idx += 4
+                }
+                else -> break
+            }
+        }
+        return result
+    }
+
+    internal fun parseFirstVarintField(bytes: ByteArray, targetField: Int): Int? {
+        var idx = 0
+        while (idx < bytes.size) {
+            val (tag, nextIdx) = readVarintFromBytes(bytes, idx) ?: break
+            idx = nextIdx
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromBytes(bytes, idx) ?: break
+                    if (fieldNum == targetField) return v
+                    idx = afterVal
+                }
+                1 -> idx += 8
+                2 -> {
+                    val (len, afterLen) = readVarintFromBytes(bytes, idx) ?: break
+                    if (len < 0 || afterLen + len > bytes.size) break
+                    idx = afterLen + len
+                }
+                5 -> idx += 4
+                else -> break
+            }
+        }
+        return null
+    }
+
+    private fun readVarintFromBytes(bytes: ByteArray, startIdx: Int): Pair<Int, Int>? {
+        var idx = startIdx
+        var result = 0
+        var shift = 0
+        while (idx < bytes.size && shift < 32) {
+            val b = bytes[idx++].toInt() and 0xFF
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) return result to idx
+            shift += 7
+        }
+        return null
     }
 
     private fun hexToBytes(hex: String): ByteArray {

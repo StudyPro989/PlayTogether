@@ -90,6 +90,11 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch {
             controllerRepository.ensureSeeded()
             refreshCompatibility()
+            val hw = bluetoothHardware.value
+            if (hw.isApiSupported && hw.hasHardware && hw.hasPermissions && hw.isEnabled) {
+                transport.bluetoothEngine.probeAndEnableHidProfile()
+                refreshCompatibility()
+            }
         }
     }
 

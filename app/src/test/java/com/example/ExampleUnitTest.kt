@@ -47,4 +47,32 @@ class ExampleUnitTest {
         assertEquals(0f, x, 0.0001f)
         assertEquals(0f, y, 0.0001f)
     }
+
+    @Test
+    fun `hid gamepad descriptor ends with EndCollection and avoids leaked Unit or Physical tags`() {
+        val desc = HidReportEncoder.GAMEPAD_REPORT_DESCRIPTOR
+        assertTrue(desc.isNotEmpty())
+        assertEquals(0x05.toByte(), desc[0])
+        assertEquals(0x01.toByte(), desc[1])
+        assertEquals(0xC0.toByte(), desc.last())
+
+        // Walk short HID items (tag+size) so operand bytes like Usage(Rz)=0x35 aren't misread as tags
+        var idx = 0
+        var openCollections = 0
+        while (idx < desc.size) {
+            val prefix = desc[idx].toInt() and 0xFF
+            val sizeCode = prefix and 0x03
+            val dataLen = if (sizeCode == 3) 4 else sizeCode
+            val tagWithoutSize = prefix and 0xFC
+            if (tagWithoutSize == 0xA0) openCollections++
+            if (tagWithoutSize == 0xC0) openCollections--
+            // Global tags: Physical Min (0x34), Physical Max (0x44), Unit (0x64)
+            assertTrue("Unexpected Physical/Unit global tag 0x%02X at $idx".format(prefix),
+                tagWithoutSize != 0x34 && tagWithoutSize != 0x44 && tagWithoutSize != 0x64
+            )
+            idx += 1 + dataLen
+        }
+        assertEquals(desc.size, idx)
+        assertEquals(0, openCollections)
+    }
 }

@@ -43,4 +43,24 @@ class ExampleRobolectricTest {
         assertEquals(CompatibilityStatus.NOT_SUPPORTED, hidItem.status)
         assertTrue(hidItem.summary.contains("does not support Bluetooth HID", ignoreCase = true))
     }
+
+    @Test
+    fun `tv remote protobuf parser extracts RemoteSetActive and RemotePingRequest val1`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val client = com.example.transport.wifi.AndroidTvRemoteClient(context, scope) { _, _, _ -> }
+
+        // RemoteMessage: field 2 (RemoteSetActive { active=622 }), field 8 (RemotePingRequest { val1=42 })
+        // field 2 tag = (2<<3)|2 = 0x12, len=3, payload: 0x08 0xEE 0x04 (622 = 0x26E -> varint EE 04)
+        // field 8 tag = (8<<3)|2 = 0x42, len=2, payload: 0x08 0x2A (42)
+        val frame = byteArrayOf(
+            0x12, 0x03, 0x08, 0xEE.toByte(), 0x04,
+            0x42, 0x02, 0x08, 0x2A
+        )
+        val fields = client.parseProtobufFields(frame)
+        assertTrue(fields.containsKey(2))
+        assertTrue(fields.containsKey(8))
+        assertEquals(622, client.parseFirstVarintField(fields[2]!!, 1))
+        assertEquals(42, client.parseFirstVarintField(fields[8]!!, 1))
+    }
 }
