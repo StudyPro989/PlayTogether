@@ -224,7 +224,7 @@ class TransportCoordinator(private val context: Context) {
     fun release() {
         bluetoothEngine.release()
         wifiCompanion.release()
-        browserBridge.stopServer()
+        browserBridge.release()
         tvRemote.release()
         scope.cancel()
     }

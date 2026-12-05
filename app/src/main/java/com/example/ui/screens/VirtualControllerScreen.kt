@@ -80,6 +80,7 @@ fun VirtualControllerScreen(
     val activeProfileWithElements by viewModel.activeProfile.collectAsStateWithLifecycle()
     val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
     val activeTransport by viewModel.activeTransportState.collectAsStateWithLifecycle()
+    val lastEncodedHex by viewModel.lastEncodedHex.collectAsStateWithLifecycle()
 
     var forceLandscape by remember(prefs.lockLandscapeInController) {
         mutableStateOf(prefs.lockLandscapeInController)
@@ -234,6 +235,31 @@ fun VirtualControllerScreen(
                         )
                     }
                 }
+            }
+
+            // Live Output Telemetry Strip (shows real-time button, stick, and packet output)
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 60.dp)
+                    .testTag("controller_output_telemetry"),
+                shape = RoundedCornerShape(999.dp),
+                color = ext.controlWell.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, ext.neonBorder)
+            ) {
+                val activeBtns = inputState.activeButtonNames()
+                val stickReadout = if (inputState.leftX != 0f || inputState.leftY != 0f || inputState.rightX != 0f || inputState.rightY != 0f) {
+                    " • L(${"%.1f".format(inputState.leftX)},${"%.1f".format(inputState.leftY)}) R(${"%.1f".format(inputState.rightX)},${"%.1f".format(inputState.rightY)})"
+                } else ""
+                val btnReadout = if (activeBtns.isEmpty()) "Idle" else activeBtns.joinToString("+")
+                val modePrefix = if (connected != null) "OUT" else "LOCAL"
+                Text(
+                    text = "$modePrefix: $btnReadout$stickReadout  [$lastEncodedHex]",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (activeBtns.isNotEmpty() || stickReadout.isNotEmpty()) ext.cyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    maxLines = 1
+                )
             }
 
             if (isLandscape) {

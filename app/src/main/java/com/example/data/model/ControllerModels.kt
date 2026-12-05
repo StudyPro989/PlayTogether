@@ -40,19 +40,20 @@ enum class DpadDirection(val hidValue: Byte, val label: String) {
 }
 
 object ControllerButtonBit {
-    const val A = 1 shl 0
-    const val B = 1 shl 1
-    const val X = 1 shl 2
-    const val Y = 1 shl 3
-    const val L1 = 1 shl 4
-    const val R1 = 1 shl 5
-    const val L2 = 1 shl 6
-    const val R2 = 1 shl 7
-    const val SELECT = 1 shl 8
-    const val START = 1 shl 9
-    const val MENU = 1 shl 10
-    const val L3 = 1 shl 11
-    const val R3 = 1 shl 12
+    // Standard Android/Linux HID gamepad button mapping (Usage Page 0x09, Buttons 1..16)
+    const val A = 1 shl 0       // Button 1 -> BTN_A / KEYCODE_BUTTON_A
+    const val B = 1 shl 1       // Button 2 -> BTN_B / KEYCODE_BUTTON_B
+    const val X = 1 shl 3       // Button 4 -> BTN_X / KEYCODE_BUTTON_X
+    const val Y = 1 shl 4       // Button 5 -> BTN_Y / KEYCODE_BUTTON_Y
+    const val L1 = 1 shl 6      // Button 7 -> BTN_TL / KEYCODE_BUTTON_L1
+    const val R1 = 1 shl 7      // Button 8 -> BTN_TR / KEYCODE_BUTTON_R1
+    const val L2 = 1 shl 8      // Button 9 -> BTN_TL2 / KEYCODE_BUTTON_L2
+    const val R2 = 1 shl 9      // Button 10 -> BTN_TR2 / KEYCODE_BUTTON_R2
+    const val SELECT = 1 shl 10 // Button 11 -> BTN_SELECT / KEYCODE_BUTTON_SELECT
+    const val START = 1 shl 11  // Button 12 -> BTN_START / KEYCODE_BUTTON_START
+    const val MENU = 1 shl 12   // Button 13 -> BTN_MODE / KEYCODE_BUTTON_MODE
+    const val L3 = 1 shl 13     // Button 14 -> BTN_THUMBL
+    const val R3 = 1 shl 14     // Button 15 -> BTN_THUMBR
 
     fun fromControlType(type: ControlType): Int? = when (type) {
         ControlType.BTN_A -> A

@@ -24,6 +24,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Local phone-hosted HTTP + RFC 6455 WebSocket server for TV Browser-Based Controller Bridge.
@@ -47,6 +48,7 @@ class BrowserBridgeServer(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val wsClients = ConcurrentHashMap<String, OutputStream>()
+    private val writeExecutor = Executors.newSingleThreadExecutor()
 
     fun startServer(preferredPort: Int = 8765) {
         if (!DeviceCapabilityChecker.isWifiConnected(context)) {
@@ -105,6 +107,7 @@ class BrowserBridgeServer(
     private fun handleClientSocket(socket: Socket) {
         val clientId = "${socket.inetAddress?.hostAddress}:${socket.port}"
         try {
+            socket.tcpNoDelay = true
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
             val headerBytes = readHttpHeader(input) ?: run {
@@ -141,6 +144,13 @@ class BrowserBridgeServer(
                 updateClientState()
                 onLog("BrowserBridge", "TV browser WebSocket connected: $clientId", false)
 
+                // Immediately push an initial neutral frame so the TV webpage shows Player status right away
+                val initialFrame = encodeTextFrame(buildInputJson(ControllerInputState(), 1, 0, 1.0f))
+                synchronized(output) {
+                    output.write(initialFrame)
+                    output.flush()
+                }
+
                 // Read frames until client disconnects (RFC 6455 close/ping handling)
                 while (!socket.isClosed) {
                     val b1 = input.read()
@@ -157,32 +167,21 @@ class BrowserBridgeServer(
                         payloadLen = ((hi shl 8) or lo).toLong()
                     } else if (payloadLen == 127L) {
                         var len = 0L
+                        var eof = false
                         for (i in 0 until 8) {
                             val b = input.read()
                             if (b == -1) {
-                                len = -1
+                                eof = true
                                 break
                             }
                             len = (len shl 8) or (b.toLong() and 0xFF)
                         }
-                        if (len < 0) break
+                        if (eof) break
                         payloadLen = len
                     }
-                    if (masked) {
-                        for (i in 0 until 4) {
-                            if (input.read() == -1) break
-                        }
-                    }
-                    var remaining = payloadLen
-                    while (remaining > 0) {
-                        val skipped = input.skip(remaining)
-                        if (skipped <= 0) {
-                            if (input.read() == -1) break
-                            remaining--
-                        } else {
-                            remaining -= skipped
-                        }
-                    }
+                    if (masked && !discardBytes(input, 4L)) break
+                    if (!discardBytes(input, payloadLen)) break
+
                     if (opcode == 0x8) break // Close frame
                     if (opcode == 0x9) { // Ping -> Pong
                         synchronized(output) {
@@ -215,6 +214,16 @@ class BrowserBridgeServer(
         }
     }
 
+    private fun discardBytes(input: BufferedInputStream, count: Long): Boolean {
+        var remaining = count
+        while (remaining > 0) {
+            val b = input.read()
+            if (b == -1) return false
+            remaining--
+        }
+        return true
+    }
+
     private fun updateClientState() {
         val count = wsClients.size
         _connectedClients.value = count
@@ -244,6 +253,36 @@ class BrowserBridgeServer(
         sensitivity: Float
     ): Boolean {
         if (wsClients.isEmpty()) return false
+        val json = buildInputJson(input, playerSlot, deadZonePercent, sensitivity)
+        val frame = encodeTextFrame(json)
+
+        // Write strictly off the main UI thread to avoid NetworkOnMainThreadException
+        writeExecutor.execute {
+            val deadClients = mutableListOf<String>()
+            wsClients.forEach { (id, out) ->
+                try {
+                    synchronized(out) {
+                        out.write(frame)
+                        out.flush()
+                    }
+                } catch (_: Throwable) {
+                    deadClients.add(id)
+                }
+            }
+            if (deadClients.isNotEmpty()) {
+                deadClients.forEach { wsClients.remove(it) }
+                updateClientState()
+            }
+        }
+        return true
+    }
+
+    private fun buildInputJson(
+        input: ControllerInputState,
+        playerSlot: Int,
+        deadZonePercent: Int,
+        sensitivity: Float
+    ): String {
         val (lx, ly) = StickAxisMath.applyDeadZoneAndSensitivity(
             input.leftX,
             input.leftY,
@@ -256,7 +295,7 @@ class BrowserBridgeServer(
             deadZonePercent,
             sensitivity
         )
-        val json = JSONObject().apply {
+        return JSONObject().apply {
             put("playerSlot", playerSlot)
             put("dpad", input.dpad.label)
             put("dpadCode", input.dpad.hidValue.toInt())
@@ -275,25 +314,8 @@ class BrowserBridgeServer(
             put("ly", ly.toDouble())
             put("rx", rx.toDouble())
             put("ry", ry.toDouble())
+            put("ts", input.timestampMs)
         }.toString()
-
-        val frame = encodeTextFrame(json)
-        val deadClients = mutableListOf<String>()
-        wsClients.forEach { (id, out) ->
-            try {
-                synchronized(out) {
-                    out.write(frame)
-                    out.flush()
-                }
-            } catch (_: Throwable) {
-                deadClients.add(id)
-            }
-        }
-        if (deadClients.isNotEmpty()) {
-            deadClients.forEach { wsClients.remove(it) }
-            updateClientState()
-        }
-        return wsClients.isNotEmpty()
     }
 
     fun sendNeutralZero(playerSlot: Int) {
@@ -310,6 +332,11 @@ class BrowserBridgeServer(
         _hostedUrl.value = null
         _connectedClients.value = 0
         _connectionState.value = TransportConnectionState.Idle
+    }
+
+    fun release() {
+        stopServer()
+        writeExecutor.shutdownNow()
     }
 
     private fun readHttpHeader(input: BufferedInputStream): ByteArray? {
@@ -368,60 +395,90 @@ class BrowserBridgeServer(
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
           <title>PlayTogether — TV Browser Bridge</title>
           <style>
-            body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#06080F; color:#F3F6FF; padding:32px; }
-            .card { max-width:900px; margin:0 auto; background:#0D1221; border:1px solid #283454; border-radius:20px; padding:28px; }
+            body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#06080F; color:#F3F6FF; padding:24px; }
+            .card { max-width:960px; margin:0 auto; background:#0D1221; border:1px solid #283454; border-radius:20px; padding:24px; }
+            .top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
             .badge { display:inline-block; padding:6px 14px; border-radius:999px; font-size:14px; font-weight:600; background:#151C2E; color:#00E5FF; border:1px solid #00E5FF44; }
             .badge.ok { color:#00E676; border-color:#00E67666; }
-            .warn { margin-top:16px; padding:14px 18px; border-radius:12px; background:#1D2740; border-left:4px solid #FFB300; color:#FFE082; font-size:15px; }
-            .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:16px; margin-top:24px; }
+            .warn { margin-top:16px; padding:12px 16px; border-radius:12px; background:#1D2740; border-left:4px solid #FFB300; color:#FFE082; font-size:14px; }
+            .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:16px; margin-top:20px; }
             .panel { background:#151C2E; border:1px solid #283454; border-radius:14px; padding:16px; }
-            .mono { font-family: ui-monospace, monospace; color:#00E5FF; font-size:15px; }
+            .mono { font-family: ui-monospace, monospace; color:#00E5FF; font-size:14px; line-height:1.6; }
+            .btns { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+            .btn { padding:6px 11px; border-radius:8px; background:#0D1221; border:1px solid #283454; color:#6C7A9C; font-weight:700; font-size:13px; }
+            .btn.on { background:#00E67633; border-color:#00E676; color:#00E676; }
+            .sticks { display:flex; gap:16px; margin-top:12px; }
+            .stick { width:84px; height:84px; border-radius:50%; background:#0D1221; border:1px solid #283454; position:relative; }
+            .puck { width:24px; height:24px; border-radius:50%; background:#00E5FF; position:absolute; top:30px; left:30px; transition: transform 40ms linear; }
           </style>
         </head>
         <body>
           <div class="card">
-            <h1>PlayTogether — Browser Receiver Bridge</h1>
-            <p>One TV. Multiple Controllers. More Fun.</p>
-            <span id="status" class="badge">Connecting WebSocket...</span>
+            <div class="top">
+              <div>
+                <h1 style="margin:0;">PlayTogether — TV Browser Receiver</h1>
+                <p style="margin:4px 0 0; color:#A3B1D1;">One TV. Multiple Controllers. More Fun.</p>
+              </div>
+              <span id="status" class="badge">Connecting WebSocket...</span>
+            </div>
             <div class="warn">
-              <strong>Important Notice:</strong> This TV web browser tab is acting as the controller receiver.
-              Inputs received here work only for compatible browser-based games/pages and cannot control native Android TV apps.
+              <strong>Browser Receiver Notice:</strong> This TV web browser tab is acting as the controller receiver.
+              Live outputs below work inside compatible browser-based games/pages and cannot control native Android TV apps.
             </div>
             <div class="grid" id="players">
-              <div class="panel"><h3>Waiting for controller input...</h3><p class="mono">Events also dispatch as window 'playtogether-input' CustomEvents.</p></div>
+              <div class="panel"><h3>Connecting...</h3><p class="mono">Listening for controller packets from your phone.</p></div>
             </div>
           </div>
           <script>
             const statusEl = document.getElementById('status');
             const playersEl = document.getElementById('players');
             const slots = {};
-            const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-            const ws = new WebSocket(wsProto + '//' + location.host + '/ws');
-            ws.onopen = () => {
-              statusEl.textContent = 'WebSocket Receiver Connected';
-              statusEl.classList.add('ok');
-            };
-            ws.onclose = () => {
-              statusEl.textContent = 'Disconnected from Phone';
-              statusEl.classList.remove('ok');
-            };
-            ws.onmessage = (evt) => {
-              try {
-                const s = JSON.parse(evt.data);
-                slots[s.playerSlot || 1] = s;
-                window.dispatchEvent(new CustomEvent('playtogether-input', { detail: s }));
-                playersEl.innerHTML = Object.keys(slots).sort().map(k => {
-                  const p = slots[k];
-                  const active = ['a','b','x','y','l1','r1','l2','r2','select','start','menu']
-                    .filter(b => p[b]).map(b => b.toUpperCase());
-                  return '<div class="panel"><h3>Player ' + k + '</h3>' +
-                    '<div class="mono">D-Pad: ' + p.dpad + '</div>' +
-                    '<div class="mono">Buttons: ' + (active.length ? active.join(', ') : 'None') + '</div>' +
-                    '<div class="mono">L: (' + p.lx.toFixed(2) + ', ' + p.ly.toFixed(2) + ')</div>' +
-                    '<div class="mono">R: (' + p.rx.toFixed(2) + ', ' + p.ry.toFixed(2) + ')</div></div>';
-                }).join('');
-              } catch (e) {}
-            };
+            let packetCount = 0;
+            function connectWs() {
+              const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+              const ws = new WebSocket(wsProto + '//' + location.host + '/ws');
+              ws.onopen = () => {
+                statusEl.textContent = 'Receiver Connected (0 packets)';
+                statusEl.classList.add('ok');
+              };
+              ws.onclose = () => {
+                statusEl.textContent = 'Disconnected — Reconnecting...';
+                statusEl.classList.remove('ok');
+                setTimeout(connectWs, 1500);
+              };
+              ws.onmessage = (evt) => {
+                try {
+                  const s = JSON.parse(evt.data);
+                  packetCount++;
+                  statusEl.textContent = 'Receiver Connected (' + packetCount + ' packets)';
+                  slots[s.playerSlot || 1] = s;
+                  window.dispatchEvent(new CustomEvent('playtogether-input', { detail: s }));
+                  renderPlayers();
+                } catch (e) {}
+              };
+            }
+            function renderPlayers() {
+              const allButtons = ['a','b','x','y','l1','r1','l2','r2','select','start','menu'];
+              playersEl.innerHTML = Object.keys(slots).sort().map(k => {
+                const p = slots[k];
+                const btnHtml = allButtons.map(b =>
+                  '<span class="btn ' + (p[b] ? 'on' : '') + '">' + b.toUpperCase() + '</span>'
+                ).join('');
+                const lxPx = (p.lx || 0) * 26;
+                const lyPx = (p.ly || 0) * 26;
+                const rxPx = (p.rx || 0) * 26;
+                const ryPx = (p.ry || 0) * 26;
+                return '<div class="panel">' +
+                  '<h3 style="margin:0 0 6px;">Player ' + k + '</h3>' +
+                  '<div class="mono">D-Pad: ' + (p.dpad || 'Center') + '</div>' +
+                  '<div class="btns">' + btnHtml + '</div>' +
+                  '<div class="sticks">' +
+                    '<div><div class="stick"><div class="puck" style="transform:translate(' + lxPx + 'px,' + lyPx + 'px)"></div></div><div class="mono" style="text-align:center;">L (' + (p.lx||0).toFixed(2) + ', ' + (p.ly||0).toFixed(2) + ')</div></div>' +
+                    '<div><div class="stick"><div class="puck" style="background:#9D4EDD; transform:translate(' + rxPx + 'px,' + ryPx + 'px)"></div></div><div class="mono" style="text-align:center;">R (' + (p.rx||0).toFixed(2) + ', ' + (p.ry||0).toFixed(2) + ')</div></div>' +
+                  '</div></div>';
+              }).join('');
+            }
+            connectWs();
           </script>
         </body>
         </html>

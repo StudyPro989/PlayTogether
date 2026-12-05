@@ -404,14 +404,15 @@ private fun BrowserBridgeTab(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (clientCount > 0) {
-                            Button(
-                                onClick = onOpenController,
-                                modifier = Modifier.weight(1f).height(48.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = ext.verifiedGreen, contentColor = ext.canvas)
-                            ) {
-                                Text("Open Controller")
-                            }
+                        Button(
+                            onClick = onOpenController,
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("bridge_open_controller_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (clientCount > 0) ext.verifiedGreen else ext.electricBlue,
+                                contentColor = if (clientCount > 0) ext.canvas else MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Text(if (clientCount > 0) "Open Controller" else "Open Controller (Waiting)")
                         }
                         OutlinedButton(
                             onClick = { viewModel.stopBrowserBridge() },
