@@ -328,12 +328,15 @@ class AndroidTvRemoteClient(
             val socket = ssl.socketFactory.createSocket() as SSLSocket
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.connect(InetSocketAddress(host, 6466), 4000)
+            socket.connect(InetSocketAddress(host, 6466), 3500)
             socket.startHandshake()
-            remoteSocket = socket
-            remoteOut = socket.outputStream
 
-            // Send RemoteConfigure (field 1 in RemoteMessage)
+            // Wait briefly for TV's RemoteConfigure / RemoteSetActive BEFORE marking Connected.
+            // Over TLS 1.3, unpaired TVs finish startHandshake() and immediately close port 6466
+            // at the application layer; waiting for the first frame prevents "Connected" from blinking
+            // and allows falling through to startPairingSession() (port 6467 PIN code).
+            socket.soTimeout = 2500
+
             val deviceInfo = encodeStringField(1, Build.MODEL) +
                 encodeStringField(2, Build.MANUFACTURER) +
                 encodeVarintField(3, 1) +
@@ -345,6 +348,24 @@ class AndroidTvRemoteClient(
                 writeVarintFrame(socket.outputStream, configureMsg)
             }
 
+            val input = socket.inputStream
+            val firstFrame = readVarintFrame(input)
+                ?: throw IllegalStateException("TV closed port 6466 before RemoteConfigure handshake (pairing needed)")
+            socket.soTimeout = 0
+
+            val firstFields = parseProtobufFields(firstFrame)
+            var sentSetActive = false
+            if (firstFields.containsKey(1) || firstFields.containsKey(2)) {
+                val tvActiveFeatures = firstFields[2]?.let { parseFirstVarintField(it, 1) } ?: 622
+                val setActiveMsg = encodeBytesField(2, encodeVarintField(1, tvActiveFeatures))
+                synchronized(socket.outputStream) {
+                    writeVarintFrame(socket.outputStream, setActiveMsg)
+                }
+                sentSetActive = true
+            }
+
+            remoteSocket = socket
+            remoteOut = socket.outputStream
             _connectionState.value = TransportConnectionState.Connected(
                 transport = TransportType.WIFI_TV_REMOTE,
                 peerName = tvName,
@@ -352,18 +373,15 @@ class AndroidTvRemoteClient(
                 activeClientCount = 1,
                 isFullGamepad = false
             )
-            onLog("TvRemoteV2", "Remote TLS session opened on $tvName ($host:6466)", false)
+            onLog("TvRemoteV2", "Remote TLS session verified on $tvName ($host:6466)", false)
 
             remoteReadJob?.cancel()
             remoteReadJob = scope.launch(Dispatchers.IO) {
-                var sentSetActive = false
                 try {
-                    val input = socket.inputStream
                     while (isActive && !socket.isClosed) {
                         val frame = readVarintFrame(input) ?: break
                         val fields = parseProtobufFields(frame)
 
-                        // Reply with RemoteSetActive (field 2, active=622) once TV sends RemoteConfigure (1) or RemoteSetActive (2)
                         if (!sentSetActive && (fields.containsKey(1) || fields.containsKey(2))) {
                             val activePayload = fields[2]
                             val tvActiveFeatures = activePayload?.let { parseFirstVarintField(it, 1) } ?: 622
@@ -405,7 +423,7 @@ class AndroidTvRemoteClient(
             }
             true
         } catch (t: Throwable) {
-            onLog("TvRemoteV2", "Failed opening port 6466 remote session on $host: ${t.message}", true)
+            onLog("TvRemoteV2", "Port 6466 not paired yet on $host (${t.message}); starting PIN pairing...", false)
             runCatching { remoteSocket?.close() }
             remoteSocket = null
             remoteOut = null

@@ -48,13 +48,19 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun PlayTogetherApp(viewModel: PlayTogetherViewModel = viewModel()) {
     val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
+    val prefsLoaded by viewModel.preferencesLoaded.collectAsStateWithLifecycle()
     val navController = rememberNavController()
 
     PlayTogetherTheme(themeMode = prefs.themeMode) {
-        val startDestination = if (prefs.onboardingCompleted) {
-            PlayTogetherRoutes.DASHBOARD
-        } else {
-            PlayTogetherRoutes.ONBOARDING
+        if (!prefsLoaded) {
+            return@PlayTogetherTheme
+        }
+        val startDestination = androidx.compose.runtime.remember {
+            if (prefs.onboardingCompleted) {
+                PlayTogetherRoutes.DASHBOARD
+            } else {
+                PlayTogetherRoutes.ONBOARDING
+            }
         }
 
         NavHost(

@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.example.data.model.ControllerInputState
 import com.example.data.model.TransportConnectionState
 import com.example.data.model.TransportType
+import com.example.transport.ControllerSessionService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +68,8 @@ class BluetoothHidControllerEngine(
     private val callbackExecutor = Executors.newSingleThreadExecutor()
     private val reportExecutor = Executors.newSingleThreadExecutor()
     private var receiverRegistered = false
+    @Volatile
+    private var isProbingOrRegistering = false
     @Volatile
     private var lastPayload: ByteArray = HidReportEncoder.neutralReport()
     @Volatile
@@ -232,6 +235,7 @@ class BluetoothHidControllerEngine(
 
         val existingHid = hidDevice
         if (existingHid != null && _hardwareStatus.value.hidRegistered) {
+            isProbingOrRegistering = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val liveConnected = runCatching { existingHid.connectedDevices.firstOrNull() }.getOrNull()
                 if (liveConnected != null) {
@@ -246,12 +250,26 @@ class BluetoothHidControllerEngine(
                     peerName = peerName,
                     detail = "Bluetooth HID Gamepad connected"
                 )
+                ControllerSessionService.start(context, "Gamepad connected to $peerName")
             } else {
                 _connectionState.value = TransportConnectionState.WaitingForPeer(
                     detail = "Gamepad HID profile active. Pair with your phone from your TV's Bluetooth settings.",
                     endpointInfo = status.adapterName.ifBlank { "This Phone" }
                 )
+                ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
             }
+            return
+        }
+
+        if (isProbingOrRegistering) {
+            onLog("BluetoothHID", "HID profile probe/registration already in progress.", false)
+            return
+        }
+        isProbingOrRegistering = true
+
+        if (existingHid != null && !_hardwareStatus.value.hidRegistered) {
+            _connectionState.value = TransportConnectionState.Checking("Registering Bluetooth HID Gamepad profile...")
+            registerHidApp(existingHid)
             return
         }
 
@@ -273,6 +291,7 @@ class BluetoothHidControllerEngine(
         }
 
         if (!proxyAccepted) {
+            isProbingOrRegistering = false
             markHidUnsupported("Your phone does not support Bluetooth HID Device mode.")
             return
         }
@@ -281,12 +300,14 @@ class BluetoothHidControllerEngine(
         probeTimeoutJob = scope.launch(Dispatchers.Main) {
             delay(3000)
             if (hidDevice == null && _connectionState.value is TransportConnectionState.Checking) {
+                isProbingOrRegistering = false
                 markHidUnsupported("Bluetooth HID service did not respond on this phone.")
             }
         }
     }
 
     private fun markHidUnsupported(reason: String) {
+        isProbingOrRegistering = false
         _hardwareStatus.value = _hardwareStatus.value.copy(
             hidProxyAvailable = false,
             hidRegistered = false
@@ -316,10 +337,12 @@ class BluetoothHidControllerEngine(
 
         override fun onServiceDisconnected(profile: Int) {
             if (profile == BluetoothProfile.HID_DEVICE) {
+                isProbingOrRegistering = false
                 hidDevice = null
                 connectedHost = null
                 _hardwareStatus.value = _hardwareStatus.value.copy(hidRegistered = false)
                 _connectionState.value = TransportConnectionState.Idle
+                ControllerSessionService.stop(context)
                 onLog("BluetoothHID", "Bluetooth HID service disconnected.", true)
             }
         }
@@ -349,6 +372,7 @@ class BluetoothHidControllerEngine(
     @SuppressLint("MissingPermission")
     private val hidCallback = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            isProbingOrRegistering = false
             _hardwareStatus.value = _hardwareStatus.value.copy(hidRegistered = registered)
             if (registered) {
                 onLog("BluetoothHID", "Gamepad SDP record registered successfully.", false)
@@ -369,12 +393,14 @@ class BluetoothHidControllerEngine(
                         activeClientCount = 1,
                         isFullGamepad = true
                     )
+                    ControllerSessionService.start(context, "Gamepad connected to $name")
                     onLog("BluetoothHID", "Detected active HID connection to $name.", false)
                 } else {
                     _connectionState.value = TransportConnectionState.WaitingForPeer(
                         detail = "Gamepad HID ready. Make phone discoverable and pair from TV Bluetooth settings.",
                         endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
                     )
+                    ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
                 }
             } else {
                 connectedHost = null
@@ -382,6 +408,7 @@ class BluetoothHidControllerEngine(
                     message = "Bluetooth HID gamepad profile unregistered.",
                     recoveryHint = "Tap Enable Gamepad Mode to re-register."
                 )
+                ControllerSessionService.stop(context)
                 onLog("BluetoothHID", "HID app unregistered.", true)
             }
         }
@@ -400,6 +427,7 @@ class BluetoothHidControllerEngine(
                         activeClientCount = 1,
                         isFullGamepad = true
                     )
+                    ControllerSessionService.start(context, "Gamepad connected to $deviceName")
                     onLog("BluetoothHID", "Connected to TV host: $deviceName", false)
 
                     // Send one neutral report shortly after L2CAP finishes settling so TV InputManager registers all axes
@@ -430,6 +458,9 @@ class BluetoothHidControllerEngine(
                             detail = detailMsg,
                             endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
                         )
+                        if (_hardwareStatus.value.hidRegistered) {
+                            ControllerSessionService.start(context, "Gamepad HID ready for TV pairing")
+                        }
                     }
                     onLog(
                         "BluetoothHID",
@@ -590,9 +621,11 @@ class BluetoothHidControllerEngine(
 
     @SuppressLint("MissingPermission")
     fun release() {
+        isProbingOrRegistering = false
         probeTimeoutJob?.cancel()
         initialReportJob?.cancel()
         sendNeutralZeroReport()
+        ControllerSessionService.stop(context)
         if (receiverRegistered) {
             runCatching { context.unregisterReceiver(bluetoothReceiver) }
             receiverRegistered = false

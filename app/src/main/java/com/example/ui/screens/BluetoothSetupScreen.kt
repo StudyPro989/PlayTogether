@@ -33,6 +33,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -267,6 +268,19 @@ fun BluetoothSetupScreen(
                             )
                         }
 
+                        is TransportConnectionState.Checking -> {
+                            Text(
+                                state.message,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = ext.warningAmber
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = ext.cyan
+                            )
+                        }
+
                         else -> {
                             Text(
                                 "Verify Bluetooth HID Device support on this phone and register it as a standard gamepad.",
@@ -350,13 +364,14 @@ fun BluetoothSetupScreen(
                                         )
                                     }
                                 }
+                                val isConnecting = btState is TransportConnectionState.Checking
+                                val isConnected = (btState as? TransportConnectionState.Connected)?.transport == TransportType.BLUETOOTH_HID
                                 Button(
                                     onClick = { viewModel.connectBondedBluetooth(peer) },
-                                    enabled = btHw.hidRegistered &&
-                                        (btState as? TransportConnectionState.Connected)?.transport != TransportType.BLUETOOTH_HID,
+                                    enabled = btHw.hidRegistered && !isConnecting && !isConnected,
                                     modifier = Modifier.height(48.dp)
                                 ) {
-                                    Text("Connect")
+                                    Text(if (isConnecting) "Connecting..." else "Connect")
                                 }
                             }
                         }

@@ -501,26 +501,47 @@ class BrowserBridgeServer(
                 } catch (e) {}
               };
             }
-            function renderPlayers() {
-              const allButtons = ['a','b','x','y','l1','r1','l2','r2','select','start','menu'];
-              playersEl.innerHTML = Object.keys(slots).sort().map(k => {
-                const p = slots[k];
+            const allButtons = ['a','b','x','y','l1','r1','l2','r2','select','start','menu'];
+            const renderedKey = { value: '' };
+            function ensurePlayerCards(keys) {
+              const keyStr = keys.join(',');
+              if (renderedKey.value === keyStr) return;
+              renderedKey.value = keyStr;
+              playersEl.innerHTML = keys.map(k => {
                 const btnHtml = allButtons.map(b =>
-                  '<span class="btn ' + (p[b] ? 'on' : '') + '">' + b.toUpperCase() + '</span>'
+                  '<span id="p' + k + '-b-' + b + '" class="btn">' + b.toUpperCase() + '</span>'
                 ).join('');
-                const lxPx = (p.lx || 0) * 26;
-                const lyPx = (p.ly || 0) * 26;
-                const rxPx = (p.rx || 0) * 26;
-                const ryPx = (p.ry || 0) * 26;
-                return '<div class="panel">' +
+                return '<div class="panel" id="panel-' + k + '">' +
                   '<h3 style="margin:0 0 6px;">Player ' + k + '</h3>' +
-                  '<div class="mono">D-Pad: ' + (p.dpad || 'Center') + '</div>' +
+                  '<div class="mono" id="p' + k + '-dpad">D-Pad: Center</div>' +
                   '<div class="btns">' + btnHtml + '</div>' +
                   '<div class="sticks">' +
-                    '<div><div class="stick"><div class="puck" style="transform:translate(' + lxPx + 'px,' + lyPx + 'px)"></div></div><div class="mono" style="text-align:center;">L (' + (p.lx||0).toFixed(2) + ', ' + (p.ly||0).toFixed(2) + ')</div></div>' +
-                    '<div><div class="stick"><div class="puck" style="background:#9D4EDD; transform:translate(' + rxPx + 'px,' + ryPx + 'px)"></div></div><div class="mono" style="text-align:center;">R (' + (p.rx||0).toFixed(2) + ', ' + (p.ry||0).toFixed(2) + ')</div></div>' +
+                    '<div><div class="stick"><div id="p' + k + '-lpuck" class="puck"></div></div><div id="p' + k + '-ltxt" class="mono" style="text-align:center;">L (0.00, 0.00)</div></div>' +
+                    '<div><div class="stick"><div id="p' + k + '-rpuck" class="puck" style="background:#9D4EDD;"></div></div><div id="p' + k + '-rtxt" class="mono" style="text-align:center;">R (0.00, 0.00)</div></div>' +
                   '</div></div>';
               }).join('');
+            }
+            function renderPlayers() {
+              const keys = Object.keys(slots).sort();
+              ensurePlayerCards(keys);
+              keys.forEach(k => {
+                const p = slots[k];
+                const dpadEl = document.getElementById('p' + k + '-dpad');
+                if (dpadEl) dpadEl.textContent = 'D-Pad: ' + (p.dpad || 'Center');
+                allButtons.forEach(b => {
+                  const btnEl = document.getElementById('p' + k + '-b-' + b);
+                  if (btnEl) btnEl.className = p[b] ? 'btn on' : 'btn';
+                });
+                const lx = p.lx || 0, ly = p.ly || 0, rx = p.rx || 0, ry = p.ry || 0;
+                const lp = document.getElementById('p' + k + '-lpuck');
+                if (lp) lp.style.transform = 'translate(' + (lx * 26) + 'px,' + (ly * 26) + 'px)';
+                const rp = document.getElementById('p' + k + '-rpuck');
+                if (rp) rp.style.transform = 'translate(' + (rx * 26) + 'px,' + (ry * 26) + 'px)';
+                const lt = document.getElementById('p' + k + '-ltxt');
+                if (lt) lt.textContent = 'L (' + lx.toFixed(2) + ', ' + ly.toFixed(2) + ')';
+                const rt = document.getElementById('p' + k + '-rtxt');
+                if (rt) rt.textContent = 'R (' + rx.toFixed(2) + ', ' + ry.toFixed(2) + ')';
+              });
             }
             connectWs();
           </script>

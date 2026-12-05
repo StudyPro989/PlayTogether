@@ -41,6 +41,9 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
     val userPreferences: StateFlow<AppUserPreferences> = preferencesRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppUserPreferences())
 
+    private val _preferencesLoaded = MutableStateFlow(false)
+    val preferencesLoaded: StateFlow<Boolean> = _preferencesLoaded.asStateFlow()
+
     val allProfiles: StateFlow<List<ProfileWithElements>> = controllerRepository.allProfiles
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -87,6 +90,13 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ConnectionAvailability.NOT_CONNECTED)
 
     init {
+        viewModelScope.launch {
+            preferencesRepository.preferencesFlow.collect {
+                if (!_preferencesLoaded.value) {
+                    _preferencesLoaded.value = true
+                }
+            }
+        }
         viewModelScope.launch {
             controllerRepository.ensureSeeded()
             refreshCompatibility()
