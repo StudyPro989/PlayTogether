@@ -1,0 +1,6 @@
+{
+  "name": "PlayTogether",
+  "description": "Smartphone virtual game controller and compatibility utility for Android TV and Google TV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

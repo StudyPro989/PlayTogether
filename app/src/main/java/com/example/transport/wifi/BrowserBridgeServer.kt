@@ -1,0 +1,429 @@
+package com.example.transport.wifi
+
+import android.content.Context
+import android.util.Base64
+import com.example.data.model.ControllerButtonBit
+import com.example.data.model.ControllerInputState
+import com.example.data.model.StickAxisMath
+import com.example.data.model.TransportConnectionState
+import com.example.data.model.TransportType
+import com.example.transport.DeviceCapabilityChecker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Local phone-hosted HTTP + RFC 6455 WebSocket server for TV Browser-Based Controller Bridge.
+ * The TV's existing web browser opens the hosted URL and acts as the receiver for browser-based
+ * games or web experiences—no PlayTogether TV app is installed or required.
+ */
+class BrowserBridgeServer(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val onLog: (source: String, message: String, isError: Boolean) -> Unit
+) {
+    private val _connectionState = MutableStateFlow<TransportConnectionState>(TransportConnectionState.Idle)
+    val connectionState: StateFlow<TransportConnectionState> = _connectionState.asStateFlow()
+
+    private val _hostedUrl = MutableStateFlow<String?>(null)
+    val hostedUrl: StateFlow<String?> = _hostedUrl.asStateFlow()
+
+    private val _connectedClients = MutableStateFlow(0)
+    val connectedClients: StateFlow<Int> = _connectedClients.asStateFlow()
+
+    private var serverSocket: ServerSocket? = null
+    private var acceptJob: Job? = null
+    private val wsClients = ConcurrentHashMap<String, OutputStream>()
+
+    fun startServer(preferredPort: Int = 8765) {
+        if (!DeviceCapabilityChecker.isWifiConnected(context)) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Wi-Fi is disconnected.",
+                recoveryHint = "Connect your phone and TV to the same Wi-Fi network to host the browser bridge."
+            )
+            onLog("BrowserBridge", "Cannot start bridge: Wi-Fi disconnected.", true)
+            return
+        }
+        val localIp = DeviceCapabilityChecker.getLocalWifiIpv4Address()
+        if (localIp == null) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Could not determine phone LAN IP address.",
+                recoveryHint = "Check your Wi-Fi connection and retry."
+            )
+            return
+        }
+
+        stopServer()
+        _connectionState.value = TransportConnectionState.Checking("Starting local HTTP/WebSocket bridge...")
+
+        acceptJob = scope.launch(Dispatchers.IO) {
+            try {
+                val socket = runCatching { ServerSocket(preferredPort) }
+                    .getOrElse { ServerSocket(0) }
+                serverSocket = socket
+                val port = socket.localPort
+                val url = "http://$localIp:$port"
+                _hostedUrl.value = url
+                _connectedClients.value = 0
+                _connectionState.value = TransportConnectionState.WaitingForPeer(
+                    detail = "Browser Bridge active. Open this URL in your TV's web browser (browser acts as receiver for web games only).",
+                    endpointInfo = url
+                )
+                onLog("BrowserBridge", "Hosting controller bridge at $url", false)
+
+                while (isActive && !socket.isClosed) {
+                    val client = runCatching { socket.accept() }.getOrNull() ?: break
+                    launch(Dispatchers.IO) {
+                        handleClientSocket(client)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (serverSocket?.isClosed != true) {
+                    _connectionState.value = TransportConnectionState.Error(
+                        message = "Browser Bridge failed to start: ${t.message}",
+                        recoveryHint = "Ensure Wi-Fi is active and no firewall blocks local ports."
+                    )
+                    onLog("BrowserBridge", "Server error: ${t.message}", true)
+                }
+            }
+        }
+    }
+
+    private fun handleClientSocket(socket: Socket) {
+        val clientId = "${socket.inetAddress?.hostAddress}:${socket.port}"
+        try {
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = socket.getOutputStream()
+            val headerBytes = readHttpHeader(input) ?: run {
+                socket.close()
+                return
+            }
+            val headerText = headerBytes.toString(Charsets.UTF_8)
+            val lines = headerText.split("\r\n")
+            val requestLine = lines.firstOrNull().orEmpty()
+            val headers = mutableMapOf<String, String>()
+            lines.drop(1).forEach { line ->
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] =
+                        line.substring(idx + 1).trim()
+                }
+            }
+
+            val isWebSocket = headers["upgrade"]?.equals("websocket", ignoreCase = true) == true
+            val wsKey = headers["sec-websocket-key"]
+
+            if (isWebSocket && !wsKey.isNullOrBlank()) {
+                val acceptKey = computeWebSocketAccept(wsKey)
+                val handshakeResponse = buildString {
+                    append("HTTP/1.1 101 Switching Protocols\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Accept: $acceptKey\r\n\r\n")
+                }
+                output.write(handshakeResponse.toByteArray(Charsets.UTF_8))
+                output.flush()
+
+                wsClients[clientId] = output
+                updateClientState()
+                onLog("BrowserBridge", "TV browser WebSocket connected: $clientId", false)
+
+                // Read frames until client disconnects (RFC 6455 close/ping handling)
+                while (!socket.isClosed) {
+                    val b1 = input.read()
+                    if (b1 == -1) break
+                    val b2 = input.read()
+                    if (b2 == -1) break
+                    val opcode = b1 and 0x0F
+                    val masked = (b2 and 0x80) != 0
+                    var payloadLen = (b2 and 0x7F).toLong()
+                    if (payloadLen == 126L) {
+                        val hi = input.read()
+                        val lo = input.read()
+                        if (hi == -1 || lo == -1) break
+                        payloadLen = ((hi shl 8) or lo).toLong()
+                    } else if (payloadLen == 127L) {
+                        var len = 0L
+                        for (i in 0 until 8) {
+                            val b = input.read()
+                            if (b == -1) {
+                                len = -1
+                                break
+                            }
+                            len = (len shl 8) or (b.toLong() and 0xFF)
+                        }
+                        if (len < 0) break
+                        payloadLen = len
+                    }
+                    if (masked) {
+                        for (i in 0 until 4) {
+                            if (input.read() == -1) break
+                        }
+                    }
+                    var remaining = payloadLen
+                    while (remaining > 0) {
+                        val skipped = input.skip(remaining)
+                        if (skipped <= 0) {
+                            if (input.read() == -1) break
+                            remaining--
+                        } else {
+                            remaining -= skipped
+                        }
+                    }
+                    if (opcode == 0x8) break // Close frame
+                    if (opcode == 0x9) { // Ping -> Pong
+                        synchronized(output) {
+                            output.write(byteArrayOf(0x8A.toByte(), 0x00))
+                            output.flush()
+                        }
+                    }
+                }
+            } else if (requestLine.startsWith("GET")) {
+                val html = buildReceiverHtml().toByteArray(Charsets.UTF_8)
+                val response = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: text/html; charset=utf-8\r\n")
+                    append("Content-Length: ${html.size}\r\n")
+                    append("Cache-Control: no-store\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                output.write(response.toByteArray(Charsets.UTF_8))
+                output.write(html)
+                output.flush()
+                socket.close()
+            } else {
+                socket.close()
+            }
+        } catch (_: Throwable) {
+        } finally {
+            wsClients.remove(clientId)
+            runCatching { socket.close() }
+            updateClientState()
+        }
+    }
+
+    private fun updateClientState() {
+        val count = wsClients.size
+        _connectedClients.value = count
+        val url = _hostedUrl.value.orEmpty()
+        if (serverSocket?.isClosed == false) {
+            if (count > 0) {
+                _connectionState.value = TransportConnectionState.Connected(
+                    transport = TransportType.WIFI_BROWSER_BRIDGE,
+                    peerName = "TV Browser ($count connected)",
+                    detail = "Browser Bridge receiver active for compatible web games",
+                    activeClientCount = count,
+                    isFullGamepad = false
+                )
+            } else {
+                _connectionState.value = TransportConnectionState.WaitingForPeer(
+                    detail = "Waiting for TV browser to open the hosted receiver page.",
+                    endpointInfo = url
+                )
+            }
+        }
+    }
+
+    fun sendInput(
+        input: ControllerInputState,
+        playerSlot: Int,
+        deadZonePercent: Int,
+        sensitivity: Float
+    ): Boolean {
+        if (wsClients.isEmpty()) return false
+        val (lx, ly) = StickAxisMath.applyDeadZoneAndSensitivity(
+            input.leftX,
+            input.leftY,
+            deadZonePercent,
+            sensitivity
+        )
+        val (rx, ry) = StickAxisMath.applyDeadZoneAndSensitivity(
+            input.rightX,
+            input.rightY,
+            deadZonePercent,
+            sensitivity
+        )
+        val json = JSONObject().apply {
+            put("playerSlot", playerSlot)
+            put("dpad", input.dpad.label)
+            put("dpadCode", input.dpad.hidValue.toInt())
+            put("a", input.isButtonPressed(ControllerButtonBit.A))
+            put("b", input.isButtonPressed(ControllerButtonBit.B))
+            put("x", input.isButtonPressed(ControllerButtonBit.X))
+            put("y", input.isButtonPressed(ControllerButtonBit.Y))
+            put("l1", input.isButtonPressed(ControllerButtonBit.L1))
+            put("r1", input.isButtonPressed(ControllerButtonBit.R1))
+            put("l2", input.isButtonPressed(ControllerButtonBit.L2))
+            put("r2", input.isButtonPressed(ControllerButtonBit.R2))
+            put("select", input.isButtonPressed(ControllerButtonBit.SELECT))
+            put("start", input.isButtonPressed(ControllerButtonBit.START))
+            put("menu", input.isButtonPressed(ControllerButtonBit.MENU))
+            put("lx", lx.toDouble())
+            put("ly", ly.toDouble())
+            put("rx", rx.toDouble())
+            put("ry", ry.toDouble())
+        }.toString()
+
+        val frame = encodeTextFrame(json)
+        val deadClients = mutableListOf<String>()
+        wsClients.forEach { (id, out) ->
+            try {
+                synchronized(out) {
+                    out.write(frame)
+                    out.flush()
+                }
+            } catch (_: Throwable) {
+                deadClients.add(id)
+            }
+        }
+        if (deadClients.isNotEmpty()) {
+            deadClients.forEach { wsClients.remove(it) }
+            updateClientState()
+        }
+        return wsClients.isNotEmpty()
+    }
+
+    fun sendNeutralZero(playerSlot: Int) {
+        sendInput(ControllerInputState(), playerSlot, 0, 1.0f)
+    }
+
+    fun stopServer() {
+        acceptJob?.cancel()
+        acceptJob = null
+        wsClients.values.forEach { runCatching { it.close() } }
+        wsClients.clear()
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        _hostedUrl.value = null
+        _connectedClients.value = 0
+        _connectionState.value = TransportConnectionState.Idle
+    }
+
+    private fun readHttpHeader(input: BufferedInputStream): ByteArray? {
+        val baos = ByteArrayOutputStream()
+        var prev3 = 0
+        var prev2 = 0
+        var prev1 = 0
+        while (baos.size() < 16384) {
+            val b = input.read()
+            if (b == -1) return null
+            baos.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                return baos.toByteArray()
+            }
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+        return null
+    }
+
+    private fun computeWebSocketAccept(key: String): String {
+        val magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        val hash = MessageDigest.getInstance("SHA-1").digest(magic.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(hash, Base64.NO_WRAP)
+    }
+
+    private fun encodeTextFrame(text: String): ByteArray {
+        val payload = text.toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        out.write(0x81) // FIN + text frame
+        when {
+            payload.size <= 125 -> out.write(payload.size)
+            payload.size <= 65535 -> {
+                out.write(126)
+                out.write((payload.size ushr 8) and 0xFF)
+                out.write(payload.size and 0xFF)
+            }
+            else -> {
+                out.write(127)
+                val len = payload.size.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    out.write(((len ushr shift) and 0xFF).toInt())
+                }
+            }
+        }
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    private fun buildReceiverHtml(): String = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>PlayTogether — TV Browser Bridge</title>
+          <style>
+            body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#06080F; color:#F3F6FF; padding:32px; }
+            .card { max-width:900px; margin:0 auto; background:#0D1221; border:1px solid #283454; border-radius:20px; padding:28px; }
+            .badge { display:inline-block; padding:6px 14px; border-radius:999px; font-size:14px; font-weight:600; background:#151C2E; color:#00E5FF; border:1px solid #00E5FF44; }
+            .badge.ok { color:#00E676; border-color:#00E67666; }
+            .warn { margin-top:16px; padding:14px 18px; border-radius:12px; background:#1D2740; border-left:4px solid #FFB300; color:#FFE082; font-size:15px; }
+            .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:16px; margin-top:24px; }
+            .panel { background:#151C2E; border:1px solid #283454; border-radius:14px; padding:16px; }
+            .mono { font-family: ui-monospace, monospace; color:#00E5FF; font-size:15px; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <h1>PlayTogether — Browser Receiver Bridge</h1>
+            <p>One TV. Multiple Controllers. More Fun.</p>
+            <span id="status" class="badge">Connecting WebSocket...</span>
+            <div class="warn">
+              <strong>Important Notice:</strong> This TV web browser tab is acting as the controller receiver.
+              Inputs received here work only for compatible browser-based games/pages and cannot control native Android TV apps.
+            </div>
+            <div class="grid" id="players">
+              <div class="panel"><h3>Waiting for controller input...</h3><p class="mono">Events also dispatch as window 'playtogether-input' CustomEvents.</p></div>
+            </div>
+          </div>
+          <script>
+            const statusEl = document.getElementById('status');
+            const playersEl = document.getElementById('players');
+            const slots = {};
+            const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const ws = new WebSocket(wsProto + '//' + location.host + '/ws');
+            ws.onopen = () => {
+              statusEl.textContent = 'WebSocket Receiver Connected';
+              statusEl.classList.add('ok');
+            };
+            ws.onclose = () => {
+              statusEl.textContent = 'Disconnected from Phone';
+              statusEl.classList.remove('ok');
+            };
+            ws.onmessage = (evt) => {
+              try {
+                const s = JSON.parse(evt.data);
+                slots[s.playerSlot || 1] = s;
+                window.dispatchEvent(new CustomEvent('playtogether-input', { detail: s }));
+                playersEl.innerHTML = Object.keys(slots).sort().map(k => {
+                  const p = slots[k];
+                  const active = ['a','b','x','y','l1','r1','l2','r2','select','start','menu']
+                    .filter(b => p[b]).map(b => b.toUpperCase());
+                  return '<div class="panel"><h3>Player ' + k + '</h3>' +
+                    '<div class="mono">D-Pad: ' + p.dpad + '</div>' +
+                    '<div class="mono">Buttons: ' + (active.length ? active.join(', ') : 'None') + '</div>' +
+                    '<div class="mono">L: (' + p.lx.toFixed(2) + ', ' + p.ly.toFixed(2) + ')</div>' +
+                    '<div class="mono">R: (' + p.rx.toFixed(2) + ', ' + p.ry.toFixed(2) + ')</div></div>';
+                }).join('');
+              } catch (e) {}
+            };
+          </script>
+        </body>
+        </html>
+    """.trimIndent()
+}

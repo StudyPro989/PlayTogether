@@ -1,0 +1,601 @@
+package com.example.transport.wifi
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import com.example.data.model.DiscoveredNetworkEndpoint
+import com.example.data.model.TransportConnectionState
+import com.example.data.model.TransportType
+import com.example.transport.DeviceCapabilityChecker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.math.BigInteger
+import java.net.InetSocketAddress
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.interfaces.RSAPublicKey
+import java.util.Date
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+enum class TvRemoteKey(val keyCode: Int, val label: String) {
+    DPAD_UP(19, "Up"),
+    DPAD_DOWN(20, "Down"),
+    DPAD_LEFT(21, "Left"),
+    DPAD_RIGHT(22, "Right"),
+    DPAD_CENTER(23, "OK"),
+    BACK(4, "Back"),
+    HOME(3, "Home"),
+    MENU(82, "Menu")
+}
+
+/**
+ * Basic Android TV Network Remote client implementing Android TV Remote Protocol v2:
+ * - mDNS discovery via _androidtvremote2._tcp.
+ * - Mutual TLS pairing on port 6467 with 6-character PIN displayed on the TV screen
+ * - Protobuf-framed key commands on port 6466
+ *
+ * Strictly exposes navigation keys (D-Pad, OK, Back, Home, Menu) and is NEVER advertised
+ * as a full gamepad.
+ */
+class AndroidTvRemoteClient(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val onLog: (source: String, message: String, isError: Boolean) -> Unit
+) {
+    private val _connectionState = MutableStateFlow<TransportConnectionState>(TransportConnectionState.Idle)
+    val connectionState: StateFlow<TransportConnectionState> = _connectionState.asStateFlow()
+
+    private val _discoveredTvs = MutableStateFlow<List<DiscoveredNetworkEndpoint>>(emptyList())
+    val discoveredTvs: StateFlow<List<DiscoveredNetworkEndpoint>> = _discoveredTvs.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val nsdManager: NsdManager? = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var scanJob: Job? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    private var pairingSocket: SSLSocket? = null
+    private var pairingServerCert: X509Certificate? = null
+    private var pendingHost: String = ""
+    private var pendingName: String = ""
+
+    private var remoteSocket: SSLSocket? = null
+    private var remoteOut: OutputStream? = null
+    private var remoteReadJob: Job? = null
+
+    fun startDiscovery() {
+        if (!DeviceCapabilityChecker.isWifiConnected(context)) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Wi-Fi is disconnected.",
+                recoveryHint = "Connect your phone and TV to the same Wi-Fi network."
+            )
+            return
+        }
+        stopDiscovery()
+        _discoveredTvs.value = emptyList()
+        _isScanning.value = true
+        onLog("TvRemoteV2", "Discovering _androidtvremote2._tcp. services on LAN...", false)
+
+        runCatching {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wifiMgr?.createMulticastLock("playtogether_tv_remote_nsd")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                _isScanning.value = false
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                _discoveredTvs.value = _discoveredTvs.value.filterNot { it.serviceName == serviceInfo.serviceName }
+            }
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                resolveTvService(serviceInfo)
+            }
+        }
+        discoveryListener = listener
+        runCatching {
+            nsdManager?.discoverServices("_androidtvremote2._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+        }
+
+        scanJob = scope.launch {
+            delay(10_000)
+            stopDiscovery()
+        }
+    }
+
+    fun stopDiscovery() {
+        scanJob?.cancel()
+        scanJob = null
+        discoveryListener?.let { runCatching { nsdManager?.stopServiceDiscovery(it) } }
+        discoveryListener = null
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+        multicastLock = null
+        _isScanning.value = false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveTvService(info: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                nsdManager?.registerServiceInfoCallback(
+                    info,
+                    { it.run() },
+                    object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
+                        override fun onServiceUpdated(resolved: NsdServiceInfo) {
+                            val host = resolved.hostAddresses.firstOrNull { !it.isLoopbackAddress }?.hostAddress ?: return
+                            addTv(resolved.serviceName, host, resolved.port)
+                            runCatching { nsdManager?.unregisterServiceInfoCallback(this) }
+                        }
+                        override fun onServiceLost() {}
+                        override fun onServiceInfoCallbackUnregistered() {}
+                    }
+                )
+            }
+        } else {
+            runCatching {
+                nsdManager?.resolveService(info, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(resolved: NsdServiceInfo) {
+                        val host = resolved.host?.hostAddress ?: return
+                        addTv(resolved.serviceName, host, resolved.port)
+                    }
+                })
+            }
+        }
+    }
+
+    private fun addTv(name: String, host: String, port: Int) {
+        val endpoint = DiscoveredNetworkEndpoint(name, "_androidtvremote2._tcp.", host, port)
+        val current = _discoveredTvs.value
+        if (current.none { it.host == host }) {
+            _discoveredTvs.value = current + endpoint
+            onLog("TvRemoteV2", "Found Android TV: $name ($host)", false)
+        }
+    }
+
+    fun connectOrPair(host: String, tvName: String = host) {
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank()) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Enter a valid TV IP address.",
+                recoveryHint = "Discover your TV or check the IP address in TV Network Settings."
+            )
+            return
+        }
+        disconnect()
+        pendingHost = cleanHost
+        pendingName = tvName
+        _connectionState.value = TransportConnectionState.Checking("Connecting to $tvName ($cleanHost)...")
+
+        scope.launch(Dispatchers.IO) {
+            // Try direct remote session on port 6466 first if already trusted
+            if (tryOpenRemoteSession(cleanHost, tvName)) {
+                return@launch
+            }
+            // Otherwise initiate pairing handshake on port 6467
+            startPairingSession(cleanHost, tvName)
+        }
+    }
+
+    private fun startPairingSession(host: String, tvName: String) {
+        try {
+            val ssl = createSslContext()
+            val socket = ssl.socketFactory.createSocket() as SSLSocket
+            socket.connect(InetSocketAddress(host, 6467), 5000)
+            socket.startHandshake()
+            val peerCert = socket.session.peerCertificates.firstOrNull() as? X509Certificate
+                ?: throw IllegalStateException("TV did not provide TLS certificate")
+            pairingSocket = socket
+            pairingServerCert = peerCert
+
+            val out = socket.outputStream
+            val input = socket.inputStream
+
+            // PairingRequest (protocolVersion=2, status=200, pairingRequest={serviceName, clientName})
+            val pairingReq = buildPairingMessage(
+                fieldTag = 10, // pairingRequest
+                inner = encodeStringField(1, "playtogether") + encodeStringField(2, "PlayTogether Phone")
+            )
+            writeVarintFrame(out, pairingReq)
+            readVarintFrame(input) // PairingRequestAck
+
+            // PairingOption (inputEncodings=[{type=3(HEX), symbolLength=6}], preferredRole=1)
+            val encoding = encodeVarintField(1, 3) + encodeVarintField(2, 6)
+            val pairingOpt = buildPairingMessage(
+                fieldTag = 20, // pairingOption
+                inner = encodeBytesField(1, encoding) + encodeVarintField(3, 1)
+            )
+            writeVarintFrame(out, pairingOpt)
+            readVarintFrame(input) // PairingOption
+
+            // PairingConfiguration (encoding={type=3, symbolLength=6}, clientRole=1)
+            val pairingCfg = buildPairingMessage(
+                fieldTag = 30, // pairingConfiguration
+                inner = encodeBytesField(1, encoding) + encodeVarintField(2, 1)
+            )
+            writeVarintFrame(out, pairingCfg)
+            readVarintFrame(input) // PairingConfigurationAck -> TV now shows 6-char hex PIN
+
+            _connectionState.value = TransportConnectionState.PairingRequired(
+                targetName = tvName,
+                targetHost = host,
+                prompt = "Enter the 6-character code displayed on your TV screen."
+            )
+            onLog("TvRemoteV2", "PIN prompt active on $tvName ($host:6467)", false)
+        } catch (t: Throwable) {
+            closePairingSocket()
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Could not connect to Android TV Remote service at $host.",
+                recoveryHint = "Ensure Android TV / Google TV is awake on the same Wi-Fi network and supports Google TV Remote v2."
+            )
+            onLog("TvRemoteV2", "Pairing handshake error: ${t.message}", true)
+        }
+    }
+
+    fun submitPairingPin(pinHex: String) {
+        val cleanPin = pinHex.trim().uppercase()
+        if (cleanPin.length < 4) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Enter the full code shown on your TV.",
+                recoveryHint = "Check your TV screen for the 6-character alphanumeric code."
+            )
+            return
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val sock = pairingSocket ?: throw IllegalStateException("Pairing socket closed")
+                val serverCert = pairingServerCert ?: throw IllegalStateException("Missing TV cert")
+                val clientCert = getOrCreateClientCertificate().certificate
+
+                val clientKey = clientCert.publicKey as RSAPublicKey
+                val serverKey = serverCert.publicKey as RSAPublicKey
+                val pinBytes = hexToBytes(cleanPin)
+                if (pinBytes.size < 3) throw IllegalArgumentException("Invalid hex PIN")
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                digest.update(unsignedModulus(clientKey))
+                digest.update(unsignedBytes(clientKey.publicExponent))
+                digest.update(unsignedModulus(serverKey))
+                digest.update(unsignedBytes(serverKey.publicExponent))
+                digest.update(pinBytes, 2, pinBytes.size - 2)
+                val secret = digest.digest()
+
+                val pairingSecretMsg = buildPairingMessage(
+                    fieldTag = 40, // pairingSecret
+                    inner = encodeBytesField(1, secret)
+                )
+                writeVarintFrame(sock.outputStream, pairingSecretMsg)
+                readVarintFrame(sock.inputStream) // PairingSecretAck
+                closePairingSocket()
+
+                onLog("TvRemoteV2", "Pairing secret accepted. Opening remote control session...", false)
+                if (!tryOpenRemoteSession(pendingHost, pendingName)) {
+                    _connectionState.value = TransportConnectionState.Error(
+                        message = "Pairing succeeded, but remote session port 6466 did not open.",
+                        recoveryHint = "Try tapping the TV again to connect."
+                    )
+                }
+            } catch (t: Throwable) {
+                closePairingSocket()
+                _connectionState.value = TransportConnectionState.Error(
+                    message = "Pairing failed: invalid PIN or TV rejected connection.",
+                    recoveryHint = "Retry pairing and enter the exact 6-character code from your TV."
+                )
+                onLog("TvRemoteV2", "PIN verification failed: ${t.message}", true)
+            }
+        }
+    }
+
+    private fun tryOpenRemoteSession(host: String, tvName: String): Boolean {
+        return try {
+            val ssl = createSslContext()
+            val socket = ssl.socketFactory.createSocket() as SSLSocket
+            socket.connect(InetSocketAddress(host, 6466), 4000)
+            socket.startHandshake()
+            remoteSocket = socket
+            remoteOut = socket.outputStream
+
+            // Send RemoteConfigure (field 1 in RemoteMessage)
+            val deviceInfo = encodeStringField(1, Build.MODEL) +
+                encodeStringField(2, Build.MANUFACTURER) +
+                encodeVarintField(3, 1) +
+                encodeStringField(4, "1.0") +
+                encodeStringField(5, "com.aistudio.playtogether")
+            val configure = encodeVarintField(1, 622) + encodeBytesField(2, deviceInfo)
+            val msg = encodeBytesField(1, configure)
+            writeVarintFrame(socket.outputStream, msg)
+
+            _connectionState.value = TransportConnectionState.Connected(
+                transport = TransportType.WIFI_TV_REMOTE,
+                peerName = tvName,
+                detail = "Basic TV Remote Navigation only (D-Pad, OK, Back, Home, Menu) — not a full gamepad",
+                activeClientCount = 1,
+                isFullGamepad = false
+            )
+            onLog("TvRemoteV2", "Remote session active on $tvName ($host:6466)", false)
+
+            remoteReadJob?.cancel()
+            remoteReadJob = scope.launch(Dispatchers.IO) {
+                try {
+                    val input = socket.inputStream
+                    while (isActive && !socket.isClosed) {
+                        val frame = readVarintFrame(input) ?: break
+                        // If RemotePingRequest (field 8) arrives, reply with RemotePingResponse (field 9)
+                        if (frame.isNotEmpty() && (frame[0].toInt() ushr 3) == 8) {
+                            val pingResponse = encodeBytesField(9, frame.copyOfRange(2, frame.size))
+                            remoteOut?.let { out ->
+                                synchronized(out) { writeVarintFrame(out, pingResponse) }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (_connectionState.value is TransportConnectionState.Connected &&
+                        (_connectionState.value as TransportConnectionState.Connected).transport == TransportType.WIFI_TV_REMOTE
+                    ) {
+                        _connectionState.value = TransportConnectionState.Idle
+                    }
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            runCatching { remoteSocket?.close() }
+            remoteSocket = null
+            remoteOut = null
+            false
+        }
+    }
+
+    fun sendKey(key: TvRemoteKey): Boolean {
+        val out = remoteOut ?: return false
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                // RemoteMessage.remoteKeyInject (field 10): keyCode=1, direction=2 (3=SHORT)
+                val keyInject = encodeVarintField(1, key.keyCode) + encodeVarintField(2, 3)
+                val frame = encodeBytesField(10, keyInject)
+                synchronized(out) {
+                    writeVarintFrame(out, frame)
+                }
+            }.onFailure {
+                onLog("TvRemoteV2", "Failed to send ${key.label}: ${it.message}", true)
+                disconnect()
+            }
+        }
+        return true
+    }
+
+    fun disconnect() {
+        remoteReadJob?.cancel()
+        remoteReadJob = null
+        closePairingSocket()
+        runCatching { remoteSocket?.close() }
+        remoteSocket = null
+        remoteOut = null
+        _connectionState.value = TransportConnectionState.Idle
+    }
+
+    fun release() {
+        stopDiscovery()
+        disconnect()
+    }
+
+    private fun closePairingSocket() {
+        runCatching { pairingSocket?.close() }
+        pairingSocket = null
+        pairingServerCert = null
+    }
+
+    // ---- Protobuf & Varint framing helpers ----
+    private fun writeVarintFrame(out: OutputStream, payload: ByteArray) {
+        val buf = ByteArrayOutputStream()
+        writeVarint(buf, payload.size)
+        buf.write(payload)
+        out.write(buf.toByteArray())
+        out.flush()
+    }
+
+    private fun readVarintFrame(input: InputStream): ByteArray? {
+        val len = readVarint(input) ?: return null
+        if (len <= 0 || len > 1_048_576) return null
+        val data = ByteArray(len)
+        DataInputStream(input).readFully(data)
+        return data
+    }
+
+    private fun writeVarint(out: ByteArrayOutputStream, value: Int) {
+        var v = value
+        while ((v and 0x7F.inv()) != 0) {
+            out.write((v and 0x7F) or 0x80)
+            v = v ushr 7
+        }
+        out.write(v and 0x7F)
+    }
+
+    private fun readVarint(input: InputStream): Int? {
+        var result = 0
+        var shift = 0
+        while (shift < 32) {
+            val b = input.read()
+            if (b == -1) return null
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) return result
+            shift += 7
+        }
+        return null
+    }
+
+    private fun buildPairingMessage(fieldTag: Int, inner: ByteArray): ByteArray {
+        return encodeVarintField(1, 2) + encodeVarintField(2, 200) + encodeBytesField(fieldTag, inner)
+    }
+
+    private fun encodeVarintField(fieldNumber: Int, value: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarint(out, (fieldNumber shl 3) or 0)
+        writeVarint(out, value)
+        return out.toByteArray()
+    }
+
+    private fun encodeStringField(fieldNumber: Int, value: String): ByteArray =
+        encodeBytesField(fieldNumber, value.toByteArray(Charsets.UTF_8))
+
+    private fun encodeBytesField(fieldNumber: Int, bytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarint(out, (fieldNumber shl 3) or 2)
+        writeVarint(out, bytes.size)
+        out.write(bytes)
+        return out.toByteArray()
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = if (hex.length % 2 == 0) hex else "0$hex"
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private fun unsignedModulus(key: RSAPublicKey): ByteArray = unsignedBytes(key.modulus)
+
+    private fun unsignedBytes(bi: BigInteger): ByteArray {
+        val raw = bi.toByteArray()
+        return if (raw.size > 1 && raw[0] == 0.toByte()) raw.copyOfRange(1, raw.size) else raw
+    }
+
+    // ---- Self-signed X.509 mTLS Certificate Management ----
+    private data class ClientIdentity(val privateKey: PrivateKey, val certificate: X509Certificate)
+
+    private fun createSslContext(): SSLContext {
+        val identity = getOrCreateClientCertificate()
+        val ks = KeyStore.getInstance("PKCS12")
+        ks.load(null, null)
+        ks.setKeyEntry("playtogether", identity.privateKey, CharArray(0), arrayOf(identity.certificate))
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(ks, CharArray(0))
+
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+
+        return SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, trustAll, SecureRandom())
+        }
+    }
+
+    private fun getOrCreateClientCertificate(): ClientIdentity {
+        val file = File(context.filesDir, "playtogether_tv_remote.p12")
+        val pass = "playtogether".toCharArray()
+        if (file.exists()) {
+            runCatching {
+                val ks = KeyStore.getInstance("PKCS12")
+                file.inputStream().use { ks.load(it, pass) }
+                val key = ks.getKey("client", pass) as PrivateKey
+                val cert = ks.getCertificate("client") as X509Certificate
+                return ClientIdentity(key, cert)
+            }
+        }
+
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val kp = kpg.generateKeyPair()
+        val cert = buildSelfSignedX509(kp)
+
+        runCatching {
+            val ks = KeyStore.getInstance("PKCS12")
+            ks.load(null, null)
+            ks.setKeyEntry("client", kp.private, pass, arrayOf(cert))
+            file.outputStream().use { ks.store(it, pass) }
+        }
+        return ClientIdentity(kp.private, cert)
+    }
+
+    private fun buildSelfSignedX509(kp: KeyPair): X509Certificate {
+        val serial = BigInteger(64, SecureRandom()).abs().let { if (it == BigInteger.ZERO) BigInteger.ONE else it }
+        val cnBytes = "PlayTogether".toByteArray(Charsets.UTF_8)
+        val rdn = derSeq(derSet(derSeq(derOid(byteArrayOf(0x55, 0x04, 0x03)) + derTag(0x0C, cnBytes))))
+        val now = Date(System.currentTimeMillis() - 86_400_000L)
+        val expiry = Date(System.currentTimeMillis() + 315_360_000_000L) // ~10 years
+        val validity = derSeq(derUtcTime(now) + derUtcTime(expiry))
+        val sha256WithRsaAlg = derSeq(
+            derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)) +
+                byteArrayOf(0x05, 0x00)
+        )
+        val tbsCert = derSeq(
+            derTag(0xA0, derInteger(BigInteger.valueOf(2))) +
+                derInteger(serial) +
+                sha256WithRsaAlg +
+                rdn +
+                validity +
+                rdn +
+                kp.public.encoded
+        )
+        val sig = Signature.getInstance("SHA256withRSA").apply {
+            initSign(kp.private)
+            update(tbsCert)
+        }.sign()
+        val fullCertDer = derSeq(tbsCert + sha256WithRsaAlg + derBitString(sig))
+        val cf = CertificateFactory.getInstance("X.509")
+        return cf.generateCertificate(ByteArrayInputStream(fullCertDer)) as X509Certificate
+    }
+
+    private fun derTag(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 128 -> out.write(len)
+            len <= 0xFF -> { out.write(0x81); out.write(len) }
+            else -> { out.write(0x82); out.write(len ushr 8); out.write(len and 0xFF) }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derSeq(content: ByteArray) = derTag(0x30, content)
+    private fun derSet(content: ByteArray) = derTag(0x31, content)
+    private fun derOid(bytes: ByteArray) = derTag(0x06, bytes)
+    private fun derInteger(value: BigInteger) = derTag(0x02, value.toByteArray())
+    private fun derBitString(bytes: ByteArray) = derTag(0x03, byteArrayOf(0x00) + bytes)
+    private fun derUtcTime(date: Date): ByteArray {
+        val fmt = java.text.SimpleDateFormat("yyMMddHHmmss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        return derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+    }
+}

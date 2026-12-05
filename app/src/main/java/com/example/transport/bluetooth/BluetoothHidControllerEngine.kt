@@ -1,0 +1,428 @@
+package com.example.transport.bluetooth
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHidDevice
+import android.bluetooth.BluetoothHidDeviceAppSdpSettings
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.example.data.model.ControllerInputState
+import com.example.data.model.TransportConnectionState
+import com.example.data.model.TransportType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+
+data class BluetoothHardwareStatus(
+    val hasHardware: Boolean = false,
+    val isEnabled: Boolean = false,
+    val isApiSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+    val hasPermissions: Boolean = false,
+    val hidProxyAvailable: Boolean? = null, // null = not yet probed
+    val hidRegistered: Boolean = false,
+    val adapterName: String = "",
+    val bondedDevices: List<BondedBluetoothPeer> = emptyList()
+)
+
+data class BondedBluetoothPeer(
+    val name: String,
+    val address: String,
+    val device: BluetoothDevice
+)
+
+class BluetoothHidControllerEngine(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val onLog: (source: String, message: String, isError: Boolean) -> Unit
+) {
+    private val bluetoothManager: BluetoothManager? =
+        context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val bluetoothAdapter: BluetoothAdapter? get() = bluetoothManager?.adapter
+
+    private val _hardwareStatus = MutableStateFlow(BluetoothHardwareStatus())
+    val hardwareStatus: StateFlow<BluetoothHardwareStatus> = _hardwareStatus.asStateFlow()
+
+    private val _connectionState = MutableStateFlow<TransportConnectionState>(TransportConnectionState.Idle)
+    val connectionState: StateFlow<TransportConnectionState> = _connectionState.asStateFlow()
+
+    private var hidDevice: BluetoothHidDevice? = null
+    private var connectedHost: BluetoothDevice? = null
+    private var probeTimeoutJob: Job? = null
+    private val callbackExecutor = Executors.newSingleThreadExecutor()
+
+    fun requiredPermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.BLUETOOTH,
+                Manifest.permission.BLUETOOTH_ADMIN
+            )
+        }
+    }
+
+    fun hasRequiredPermissions(): Boolean {
+        return requiredPermissions().all { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun refreshCapabilities(): BluetoothHardwareStatus {
+        val adapter = bluetoothAdapter
+        val hasHw = context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH) && adapter != null
+        val enabled = adapter?.isEnabled == true
+        val apiOk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val permOk = hasRequiredPermissions()
+
+        val bonded = if (hasHw && enabled && permOk) {
+            runCatching {
+                adapter?.bondedDevices.orEmpty().map { dev ->
+                    BondedBluetoothPeer(
+                        name = dev.name ?: "Unknown Bluetooth Device",
+                        address = dev.address ?: "",
+                        device = dev
+                    )
+                }.sortedBy { it.name }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val adapterName = if (hasHw && permOk) {
+            runCatching { adapter?.name.orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+
+        val updated = _hardwareStatus.value.copy(
+            hasHardware = hasHw,
+            isEnabled = enabled,
+            isApiSupported = apiOk,
+            hasPermissions = permOk,
+            adapterName = adapterName,
+            bondedDevices = bonded
+        )
+        _hardwareStatus.value = updated
+
+        when {
+            !apiOk -> {
+                _connectionState.value = TransportConnectionState.Unsupported(
+                    reason = "Android 9 (API 28) or newer is required for Bluetooth HID Device mode.",
+                    recoveryHint = "Use a compatible Wi-Fi controller integration instead."
+                )
+            }
+            !hasHw -> {
+                _connectionState.value = TransportConnectionState.Unsupported(
+                    reason = "This device has no Bluetooth adapter.",
+                    recoveryHint = "Bluetooth HID mode is unavailable. Try Wi-Fi integrations."
+                )
+            }
+            !permOk -> {
+                _connectionState.value = TransportConnectionState.Idle
+            }
+            !enabled -> {
+                _connectionState.value = TransportConnectionState.Error(
+                    message = "Bluetooth is turned off.",
+                    recoveryHint = "Turn on Bluetooth in Android settings to enable gamepad mode."
+                )
+            }
+            updated.hidProxyAvailable == false -> {
+                _connectionState.value = TransportConnectionState.Unsupported(
+                    reason = "Your phone does not support Bluetooth HID Device mode.",
+                    recoveryHint = "Your TV may support Bluetooth controllers, but this phone firmware disables the HID Device profile. Try Wi-Fi modes."
+                )
+            }
+        }
+        return updated
+    }
+
+    @SuppressLint("MissingPermission")
+    fun probeAndEnableHidProfile() {
+        val status = refreshCapabilities()
+        if (!status.isApiSupported || !status.hasHardware) return
+        if (!status.hasPermissions) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Bluetooth permissions are required to activate HID gamepad mode.",
+                recoveryHint = "Grant Bluetooth permissions when prompted."
+            )
+            return
+        }
+        if (!status.isEnabled) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "Bluetooth is currently disabled.",
+                recoveryHint = "Enable Bluetooth first, then try again."
+            )
+            return
+        }
+
+        if (hidDevice != null && _hardwareStatus.value.hidRegistered) {
+            if (connectedHost != null) {
+                val peerName = runCatching { connectedHost?.name }.getOrNull() ?: "Android TV"
+                _connectionState.value = TransportConnectionState.Connected(
+                    transport = TransportType.BLUETOOTH_HID,
+                    peerName = peerName,
+                    detail = "Bluetooth HID Gamepad connected"
+                )
+            } else {
+                _connectionState.value = TransportConnectionState.WaitingForPeer(
+                    detail = "Gamepad HID profile active. Pair with your phone from your TV's Bluetooth settings.",
+                    endpointInfo = status.adapterName.ifBlank { "This Phone" }
+                )
+            }
+            return
+        }
+
+        _connectionState.value = TransportConnectionState.Checking("Checking Bluetooth HID Device support...")
+        onLog("BluetoothHID", "Probing BluetoothProfile.HID_DEVICE proxy...", false)
+
+        val proxyAccepted = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                bluetoothAdapter?.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE) == true
+            } else {
+                false
+            }
+        } catch (se: SecurityException) {
+            onLog("BluetoothHID", "Permission denied while probing HID proxy: ${se.message}", true)
+            false
+        } catch (t: Throwable) {
+            onLog("BluetoothHID", "Failed to probe HID proxy: ${t.message}", true)
+            false
+        }
+
+        if (!proxyAccepted) {
+            markHidUnsupported("Your phone does not support Bluetooth HID Device mode.")
+            return
+        }
+
+        probeTimeoutJob?.cancel()
+        probeTimeoutJob = scope.launch(Dispatchers.Main) {
+            delay(3000)
+            if (hidDevice == null && _connectionState.value is TransportConnectionState.Checking) {
+                markHidUnsupported("Bluetooth HID service did not respond on this phone.")
+            }
+        }
+    }
+
+    private fun markHidUnsupported(reason: String) {
+        _hardwareStatus.value = _hardwareStatus.value.copy(
+            hidProxyAvailable = false,
+            hidRegistered = false
+        )
+        _connectionState.value = TransportConnectionState.Unsupported(
+            reason = reason,
+            recoveryHint = "Your TV may support Bluetooth controllers, but this phone cannot act as one. Check Wi-Fi options."
+        )
+        onLog("BluetoothHID", reason, true)
+    }
+
+    @SuppressLint("MissingPermission")
+    private val profileListener = object : BluetoothProfile.ServiceListener {
+        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            if (profile != BluetoothProfile.HID_DEVICE || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+            probeTimeoutJob?.cancel()
+            val hid = proxy as? BluetoothHidDevice
+            if (hid == null) {
+                markHidUnsupported("HID Device proxy returned null.")
+                return
+            }
+            hidDevice = hid
+            _hardwareStatus.value = _hardwareStatus.value.copy(hidProxyAvailable = true)
+            onLog("BluetoothHID", "HID Device profile proxy connected. Registering SDP gamepad descriptor...", false)
+            registerHidApp(hid)
+        }
+
+        override fun onServiceDisconnected(profile: Int) {
+            if (profile == BluetoothProfile.HID_DEVICE) {
+                hidDevice = null
+                connectedHost = null
+                _hardwareStatus.value = _hardwareStatus.value.copy(hidRegistered = false)
+                _connectionState.value = TransportConnectionState.Idle
+                onLog("BluetoothHID", "Bluetooth HID service disconnected.", true)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerHidApp(hid: BluetoothHidDevice) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val sdp = BluetoothHidDeviceAppSdpSettings(
+            "PlayTogether Controller",
+            "Virtual Gamepad for Android TV",
+            "PlayTogether",
+            BluetoothHidDevice.SUBCLASS2_GAMEPAD,
+            HidReportEncoder.GAMEPAD_REPORT_DESCRIPTOR
+        )
+        val registered = try {
+            hid.registerApp(sdp, null, null, callbackExecutor, hidCallback)
+        } catch (t: Throwable) {
+            onLog("BluetoothHID", "registerApp threw exception: ${t.message}", true)
+            false
+        }
+        if (!registered) {
+            markHidUnsupported("Phone rejected Bluetooth HID gamepad registration.")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private val hidCallback = object : BluetoothHidDevice.Callback() {
+        override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            _hardwareStatus.value = _hardwareStatus.value.copy(hidRegistered = registered)
+            if (registered) {
+                onLog("BluetoothHID", "Gamepad SDP record registered successfully.", false)
+                if (pluggedDevice != null) {
+                    // Check actual state via connection callback; stay WaitingForPeer until STATE_CONNECTED
+                    _connectionState.value = TransportConnectionState.WaitingForPeer(
+                        detail = "Ready for TV pairing. Open Bluetooth settings on your TV and select this phone.",
+                        endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
+                    )
+                } else {
+                    _connectionState.value = TransportConnectionState.WaitingForPeer(
+                        detail = "Gamepad HID ready. Make phone discoverable and pair from TV Bluetooth settings.",
+                        endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
+                    )
+                }
+            } else {
+                connectedHost = null
+                _connectionState.value = TransportConnectionState.Error(
+                    message = "Bluetooth HID gamepad profile unregistered.",
+                    recoveryHint = "Tap Enable Gamepad Mode to re-register."
+                )
+                onLog("BluetoothHID", "HID app unregistered.", true)
+            }
+        }
+
+        override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
+            val deviceName = runCatching { device?.name }.getOrNull() ?: "Android TV"
+            when (state) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    connectedHost = device
+                    _connectionState.value = TransportConnectionState.Connected(
+                        transport = TransportType.BLUETOOTH_HID,
+                        peerName = deviceName,
+                        detail = "Connected as standard Bluetooth Gamepad",
+                        activeClientCount = 1,
+                        isFullGamepad = true
+                    )
+                    onLog("BluetoothHID", "Connected to TV host: $deviceName", false)
+                }
+                BluetoothProfile.STATE_CONNECTING -> {
+                    _connectionState.value = TransportConnectionState.Checking("Connecting to $deviceName...")
+                    onLog("BluetoothHID", "Connecting to $deviceName...", false)
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (connectedHost == device || connectedHost == null) {
+                        connectedHost = null
+                        _connectionState.value = TransportConnectionState.WaitingForPeer(
+                            detail = "Disconnected from $deviceName. Reconnect from TV Bluetooth menu or tap a paired TV below.",
+                            endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
+                        )
+                    }
+                    onLog("BluetoothHID", "Disconnected from $deviceName.", false)
+                }
+            }
+        }
+
+        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || device == null) return
+            runCatching {
+                hidDevice?.replyReport(device, type, id, HidReportEncoder.neutralReport())
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun connectToBondedHost(peer: BondedBluetoothPeer) {
+        val hid = hidDevice
+        if (hid == null || !_hardwareStatus.value.hidRegistered) {
+            _connectionState.value = TransportConnectionState.Error(
+                message = "HID gamepad profile is not registered yet.",
+                recoveryHint = "Enable Gamepad Mode first before connecting to a paired TV."
+            )
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            _connectionState.value = TransportConnectionState.Checking("Connecting to ${peer.name}...")
+            val initiated = runCatching { hid.connect(peer.device) }.getOrDefault(false)
+            if (!initiated) {
+                _connectionState.value = TransportConnectionState.Error(
+                    message = "Could not initiate HID connection to ${peer.name}.",
+                    recoveryHint = "Ensure ${peer.name} is powered on, within range, and accepts Bluetooth gamepads, or initiate pairing from the TV."
+                )
+                onLog("BluetoothHID", "hid.connect(${peer.name}) returned false.", true)
+            } else {
+                onLog("BluetoothHID", "Requested HID connection to ${peer.name}...", false)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendInput(input: ControllerInputState, deadZonePercent: Int, sensitivity: Float): Boolean {
+        val host = connectedHost ?: return false
+        val hid = hidDevice ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val payload = HidReportEncoder.encodeReport(input, deadZonePercent, sensitivity)
+        return runCatching {
+            hid.sendReport(host, HidReportEncoder.REPORT_ID, payload)
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendNeutralZeroReport() {
+        val host = connectedHost ?: return
+        val hid = hidDevice ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        runCatching {
+            hid.sendReport(host, HidReportEncoder.REPORT_ID, HidReportEncoder.neutralReport())
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun disconnect() {
+        sendNeutralZeroReport()
+        val host = connectedHost
+        val hid = hidDevice
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && host != null && hid != null) {
+            runCatching { hid.disconnect(host) }
+        }
+        connectedHost = null
+        if (_hardwareStatus.value.hidRegistered) {
+            _connectionState.value = TransportConnectionState.WaitingForPeer(
+                detail = "Disconnected. Pair or select a TV when ready.",
+                endpointInfo = _hardwareStatus.value.adapterName.ifBlank { "This Phone" }
+            )
+        } else {
+            _connectionState.value = TransportConnectionState.Idle
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun release() {
+        probeTimeoutJob?.cancel()
+        sendNeutralZeroReport()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { hidDevice?.unregisterApp() }
+            runCatching {
+                hidDevice?.let { bluetoothAdapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
+            }
+        }
+        hidDevice = null
+        connectedHost = null
+        callbackExecutor.shutdownNow()
+    }
+}

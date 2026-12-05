@@ -1,0 +1,44 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Custom stylized gamepad silhouette centered in 66dp safe zone -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M36,41 C28,41 23,48 22,58 L21,67 C20.5,71 23.5,74 27,74 C30,74 32,71 35,66 L40,59 L68,59 L73,66 C76,71 78,74 81,74 C84.5,74 87.5,71 87,67 L86,58 C85,48 80,41 72,41 Z" />
+    <!-- Inner body cut/overlay for layered futuristic look -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37,43 C30,43 25.5,49 24.5,58 L23.8,65.5 C23.5,68 25.3,70 27.5,70 C29.2,70 30.8,68 33.2,64 L38.5,57 L69.5,57 L74.8,64 C77.2,68 78.8,70 80.5,70 C82.7,70 84.5,68 84.2,65.5 L83.5,58 C82.5,49 78,43 71,43 Z" />
+    <!-- D-pad -->
+    <path
+        android:fillColor="#0D1221"
+        android:pathData="M35,47 H39 V50 H42 V54 H39 V57 H35 V54 H32 V50 H35 Z" />
+    <!-- ABXY neon dots -->
+    <path
+        android:fillColor="#2979FF"
+        android:pathData="M69,48 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M69,56 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#9D4EDD"
+        android:pathData="M65,52 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#FF4D6D"
+        android:pathData="M73,52 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <!-- Signal arcs above controller -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,35 C49,31 59,31 63,35"
+        android:strokeWidth="2.8"
+        android:strokeColor="#00E5FF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M49,38.5 C52,36 56,36 59,38.5"
+        android:strokeWidth="2.5"
+        android:strokeColor="#9D4EDD"
+        android:strokeLineCap="round" />
+</vector>

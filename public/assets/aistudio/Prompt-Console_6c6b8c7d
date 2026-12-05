@@ -1,0 +1,415 @@
+PLAYTOGETHER — COMPLETE MASTER PROMPT
+
+Smartphone Game Controller for Android TV & Google TV
+
+1. PROJECT OVERVIEW
+
+Build a premium Android application named PlayTogether.
+
+Tagline: One TV. Multiple Controllers. More Fun.
+
+PlayTogether is a smartphone-based virtual game controller that allows people to use their Android phones as additional controllers for compatible games running on Android TV and Google TV.
+
+The main purpose is to let two or more people play together using their phones as controllers, without requiring everyone to own a physical game controller.
+
+2. MOST IMPORTANT REQUIREMENTS
+
+These requirements are mandatory:
+
+1. PlayTogether must be installed ONLY on the user's Android phone.
+2. The Android TV or Google TV must NOT require PlayTogether installation.
+3. Do not create a TV application, TV APK, TV receiver app, or TV-side PlayTogether software.
+4. Do not include built-in games.
+5. Do not include a game library, game marketplace, game downloads, or game recommendations.
+6. The app must support Bluetooth and Wi-Fi connection modes where technically possible.
+7. Never pretend a connection or controller input works when it does not.
+8. Clearly explain compatibility limitations to the user.
+9. The app must function as a controller utility, not as a gaming platform.
+
+3. PLATFORM AND TECHNOLOGY
+
+Build a native Android smartphone application.
+
+Preferred technology:
+
+- Kotlin
+- Jetpack Compose
+- Material 3
+- Android Bluetooth APIs
+- Android Bluetooth HID Device API where supported
+- Local networking APIs for compatible Wi-Fi integrations
+
+Target Android 9 or newer where practical, but check API and manufacturer support before enabling specific features.
+
+The app must detect the device's actual capabilities rather than assuming all Android phones support the same features.
+
+4. CONNECTION SYSTEM
+
+Create two main connection options.
+
+A. Bluetooth Controller Mode — Primary Feature
+
+The phone should act as a standard Bluetooth HID game controller when the phone hardware, Android version, and manufacturer software support Bluetooth HID Device functionality.
+
+Expected workflow:
+
+1. User opens PlayTogether.
+2. User selects Bluetooth Controller.
+3. App checks whether Bluetooth is available.
+4. App checks whether Bluetooth HID Device functionality is supported.
+5. If supported, the app requests the necessary permissions and enables the supported controller functionality.
+6. The app guides the user to open the TV's existing Bluetooth settings.
+7. User pairs the phone with the TV as a Bluetooth game controller, if the TV supports it.
+8. User opens a compatible game on the TV.
+9. User uses the virtual controller on their phone.
+
+Important:
+
+- Do not assume every Android phone supports Bluetooth HID Device mode.
+- Do not claim that every Android TV recognizes phones as gamepads.
+- Do not claim that every game supports multiple controllers.
+- Show a clear compatibility warning if a device does not support the required functionality.
+- Never simulate a successful pairing.
+
+B. Wi-Fi Controller Mode — Conditional Feature
+
+Create a Wi-Fi controller mode for environments where a compatible existing TV-side interface or game-specific integration is already available.
+
+Possible compatible interfaces may include:
+
+- An existing TV browser that supports a compatible controller webpage.
+- A game that already supports network-based controller input.
+- An existing compatible receiver or service already installed on the TV.
+- Another documented, supported interface that does not require installing PlayTogether on the TV.
+
+Important technical restrictions:
+
+- Do not create or require a new PlayTogether TV receiver.
+- Do not claim that Wi-Fi can control arbitrary third-party TV games without a compatible receiving interface.
+- Do not create a fake QR pairing process that cannot deliver inputs to the TV.
+- Do not show a connected status until a real compatible connection is established.
+- If the TV has no compatible existing receiver or integration, explain that Wi-Fi control is unavailable for that setup and recommend Bluetooth if supported.
+
+5. MAIN DASHBOARD
+
+Design a premium dashboard containing:
+
+- PlayTogether logo and app name.
+- Tagline: One TV. Multiple Controllers. More Fun.
+- Bluetooth Controller card.
+- Wi-Fi Controller card.
+- Device Compatibility card.
+- Controller Customization card.
+- Connection Help section.
+- Settings icon.
+
+Each connection card should display its current availability:
+
+- Available
+- Checking compatibility
+- Unsupported
+- Connected
+- Not connected
+
+Do not display a connection as available unless the app has verified the required capability.
+
+6. VIRTUAL GAME CONTROLLER
+
+Create a responsive virtual gamepad interface.
+
+Include:
+
+Left side
+
+- Analog joystick
+- D-pad
+- Up, Down, Left and Right buttons
+
+Right side
+
+- A button
+- B button
+- X button
+- Y button
+- Right analog stick, if supported by the selected controller profile
+
+Additional controls
+
+- L1
+- R1
+- L2
+- R2
+- Start
+- Select
+- Menu
+
+Controller requirements:
+
+- Support simultaneous button presses.
+- Support multitouch.
+- Maintain correct press and release states.
+- Prevent buttons from remaining stuck after a touch ends or the app loses focus.
+- Support joystick movement and configurable dead zones.
+- Provide responsive input handling.
+- Keep the controller usable in both landscape and portrait orientations.
+- Allow a full-screen landscape controller layout.
+
+7. CONTROLLER CUSTOMIZATION
+
+Allow users to customize their controller layout.
+
+Features:
+
+- Move buttons.
+- Resize buttons.
+- Change button colors.
+- Adjust button transparency.
+- Adjust joystick size.
+- Adjust joystick sensitivity.
+- Adjust analog dead zone.
+- Save custom controller layouts.
+- Restore the default layout.
+- Create different controller profiles.
+
+Provide a live preview while editing.
+
+8. MULTIPLE PLAYER SUPPORT
+
+Design the app to support multiple phones acting as separate controllers when the TV, game, and connection method genuinely support multiple controllers.
+
+Display:
+
+- Player 1
+- Player 2
+- Player 3
+- Player 4
+
+However, do not create fictional multiplayer connections.
+
+For Bluetooth mode, multiple phones must independently pair with the TV if the TV supports multiple Bluetooth game controllers.
+
+For Wi-Fi mode, multiple players are supported only if the existing compatible receiver or game integration accepts multiple clients.
+
+Show the actual number of connected controllers, not an assumed number.
+
+9. DEVICE COMPATIBILITY CENTER
+
+Create a detailed compatibility-checking screen.
+
+Check and display:
+
+Phone checks
+
+- Android version
+- Bluetooth availability
+- Bluetooth permissions
+- Bluetooth HID Device support
+- Wi-Fi availability
+- Required system capabilities
+
+TV checks
+
+- Android TV or Google TV compatibility
+- Bluetooth gamepad pairing availability
+- Whether the TV recognizes the phone as a game controller
+- Whether a compatible Wi-Fi receiving interface is available
+
+Game compatibility
+
+- Whether the game accepts standard gamepad input
+- Whether the game supports multiple controllers
+- Whether the expected buttons are recognized, where this can be verified
+
+Use clear status labels:
+
+- Supported
+- Not supported
+- Partially supported
+- Needs manual testing
+- Unknown
+
+Never claim that a game is compatible based only on the TV being connected.
+
+10. CONNECTION DIAGNOSTICS
+
+Create a troubleshooting and diagnostics screen.
+
+Include:
+
+- Bluetooth availability test.
+- HID support test.
+- TV pairing instructions.
+- Controller recognition test where possible.
+- Wi-Fi interface availability test.
+- Input responsiveness test where possible.
+- Reconnection status.
+- Clear error messages.
+
+Examples of useful messages:
+
+"Your phone does not support Bluetooth HID Device mode."
+
+"Your TV may support Bluetooth controllers, but this phone cannot act as one."
+
+"Wi-Fi controller mode requires a compatible existing TV interface."
+
+"Your phone is paired, but the selected game may not support gamepad input."
+
+11. USER EXPERIENCE
+
+Make the app simple enough for a first-time user.
+
+Suggested first-use flow:
+
+1. Welcome screen.
+2. Explain what PlayTogether does.
+3. Ask for the necessary Android permissions only when needed.
+4. Check device compatibility.
+5. Recommend the available connection method.
+6. Guide the user through the TV's built-in Bluetooth pairing settings.
+7. Open the virtual controller after a successful connection.
+
+Include a clear help guide with illustrated instructions.
+
+12. UI AND VISUAL DESIGN
+
+Use a premium futuristic gaming interface.
+
+Color palette
+
+- Deep black
+- Dark navy
+- Charcoal
+- Electric blue
+- Neon purple
+- Cyan
+- Limited neon green for successful connection states
+
+Design style
+
+- Modern gaming dashboard
+- Rounded cards
+- Subtle neon borders
+- Soft glow effects
+- Smooth transitions
+- Premium typography
+- Clean spacing
+- High contrast
+- Responsive layouts
+
+Avoid excessive glow, clutter, and unnecessary animations.
+
+The controller buttons should be large enough for comfortable touchscreen use.
+
+13. SETTINGS
+
+Include:
+
+- Theme selection.
+- Vibration settings, where supported.
+- Controller layout settings.
+- Button customization.
+- Joystick sensitivity.
+- Connection preferences.
+- Reconnection preferences.
+- Help and troubleshooting.
+- About PlayTogether.
+- Privacy information.
+
+14. PRIVACY AND SECURITY
+
+- No account should be required for basic local controller functionality.
+- Do not collect unnecessary personal information.
+- Do not send controller inputs to external servers.
+- Prefer local communication.
+- Request permissions only when necessary.
+- Explain why each permission is needed.
+- Store controller layouts locally.
+- Do not expose connection information unnecessarily.
+
+15. ERROR HANDLING
+
+Handle these situations properly:
+
+- Bluetooth is turned off.
+- Bluetooth permissions are denied.
+- HID functionality is unsupported.
+- TV does not recognize the phone as a gamepad.
+- Bluetooth pairing fails.
+- Wi-Fi is disconnected.
+- No compatible Wi-Fi receiver exists.
+- Game does not recognize controller inputs.
+- Multiple controllers are not supported.
+- Connection is interrupted.
+- User exits the controller screen.
+
+Provide useful recovery instructions for each situation.
+
+16. PERFORMANCE REQUIREMENTS
+
+- Low-latency input handling.
+- Smooth joystick movement.
+- Accurate button press and release events.
+- Stable multitouch.
+- Efficient battery usage.
+- No unnecessary background processes.
+- Reliable connection-state management.
+- Responsive UI on different Android screen sizes.
+
+17. TESTING REQUIREMENTS
+
+Test the application on real Android phones and Android TV or Google TV devices.
+
+Test:
+
+- Bluetooth HID capability detection.
+- Bluetooth pairing.
+- TV controller recognition.
+- Button input.
+- Joystick input.
+- Simultaneous button presses.
+- Multiple phone pairing, where supported.
+- Wi-Fi compatibility detection.
+- Reconnection.
+- Unsupported-device handling.
+- App backgrounding and returning.
+
+Do not mark a feature complete merely because its screen or button has been created. Verify the underlying functionality.
+
+18. STRICTLY FORBIDDEN FEATURES
+
+Do not add:
+
+- Built-in games.
+- Mini-games.
+- Game downloads.
+- Game marketplace.
+- Game recommendations.
+- TV application.
+- TV APK.
+- PlayTogether TV receiver.
+- Mandatory TV-side installation.
+- Fake QR pairing.
+- Fake device discovery.
+- Fake connected indicators.
+- Fake Bluetooth HID functionality.
+- Unsupported Wi-Fi input injection.
+- Advertising that promises universal compatibility.
+
+19. FINAL DEVELOPMENT INSTRUCTIONS
+
+Build a complete, polished, functional Android smartphone application named PlayTogether.
+
+Prioritize reliable Bluetooth HID controller functionality on compatible phones.
+
+Implement Wi-Fi only for genuinely supported receiver-free or already-existing integrations.
+
+If a technical requirement cannot be fulfilled without installing software on the TV, do not secretly add that requirement. Clearly explain the limitation and keep the TV installation-free requirement intact.
+
+Focus on making the controller experience excellent: attractive design, responsive controls, clear compatibility information, simple setup, and reliable input handling.
+
+Final product identity:
+
+PlayTogether — One TV. Multiple Controllers. More Fun.
+
+A smartphone-only controller utility for compatible Android TV and Google TV gaming setups.
