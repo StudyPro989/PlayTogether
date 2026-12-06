@@ -346,11 +346,12 @@ class AndroidTvRemoteClient(
                 val pinBytes = hexToBytes(cleanPin)
                 if (pinBytes.size < 3) throw IllegalArgumentException("PIN must be 6 hex characters")
 
-                val secret = computePairingSecret(clientKey, serverKey, pinBytes)
-                val checksumMatch = secret.size >= 2 && secret[0] == pinBytes[0] && secret[1] == pinBytes[1]
+                val resolution = resolvePairingSecret(clientKey, serverKey, pinBytes)
+                val secret = resolution.secret
+                val checksumMatch = resolution.checksumMatch
                 onLog(
                     "TvRemoteV2",
-                    "Computed pairing secret (checksumMatch=$checksumMatch, pinPrefix=${cleanPin.take(4)})",
+                    "Computed pairing secret (variant=${resolution.variant}, checksumMatch=$checksumMatch, pinPrefix=${cleanPin.take(4)})",
                     !checksumMatch
                 )
 
@@ -370,7 +371,7 @@ class AndroidTvRemoteClient(
                     )
                 val ackStatus = parseFirstVarintField(secretAck, 2)
                 if (ackStatus != null && ackStatus != 200) {
-                    throw IllegalStateException("TV rejected pairing code (status=$ackStatus, checksumMatch=$checksumMatch)")
+                    throw IllegalStateException("TV rejected pairing code (status=$ackStatus, checksumMatch=$checksumMatch, variant=${resolution.variant})")
                 }
                 closePairingSocket()
                 if (sessionGeneration.get() != myGeneration) return@launch
@@ -832,18 +833,58 @@ class AndroidTvRemoteClient(
 
     internal data class ClientIdentity(val privateKey: PrivateKey, val certificate: X509Certificate)
 
+    internal data class PairingSecretResolution(
+        val secret: ByteArray,
+        val checksumMatch: Boolean,
+        val variant: String
+    )
+
     companion object {
-        internal fun computePairingSecret(
+        internal fun resolvePairingSecret(
             clientKey: RSAPublicKey,
             serverKey: RSAPublicKey,
             pinBytes: ByteArray
+        ): PairingSecretResolution {
+            require(pinBytes.size >= 3) { "PIN must be at least 3 bytes (6 hex characters)" }
+
+            // 1. Standard client-first with 2-byte checksum prefix + 1-byte nonce (pinBytes[2])
+            val c2sNonce1 = computePairingSecret(clientKey, serverKey, pinBytes, nonceOffset = 2)
+            if (c2sNonce1.size >= 2 && c2sNonce1[0] == pinBytes[0] && c2sNonce1[1] == pinBytes[1]) {
+                return PairingSecretResolution(c2sNonce1, true, "c2s_nonce1")
+            }
+
+            // 2. Android TV Remote v2 / androidtvremote2 format: 1-byte checksum (code[:2]) + 2-byte nonce (code[2:])
+            val c2sNonce2 = computePairingSecret(clientKey, serverKey, pinBytes, nonceOffset = 1)
+            if (c2sNonce2.isNotEmpty() && c2sNonce2[0] == pinBytes[0]) {
+                return PairingSecretResolution(c2sNonce2, true, "c2s_nonce2")
+            }
+
+            // 3. Reversed key order fallbacks in case peer treats output/input certificate ordering inversely
+            val s2cNonce1 = computePairingSecret(serverKey, clientKey, pinBytes, nonceOffset = 2)
+            if (s2cNonce1.size >= 2 && s2cNonce1[0] == pinBytes[0] && s2cNonce1[1] == pinBytes[1]) {
+                return PairingSecretResolution(s2cNonce1, true, "s2c_nonce1")
+            }
+
+            val s2cNonce2 = computePairingSecret(serverKey, clientKey, pinBytes, nonceOffset = 1)
+            if (s2cNonce2.isNotEmpty() && s2cNonce2[0] == pinBytes[0]) {
+                return PairingSecretResolution(s2cNonce2, true, "s2c_nonce2")
+            }
+
+            return PairingSecretResolution(c2sNonce1, false, "none")
+        }
+
+        internal fun computePairingSecret(
+            clientKey: RSAPublicKey,
+            serverKey: RSAPublicKey,
+            pinBytes: ByteArray,
+            nonceOffset: Int = 2
         ): ByteArray {
             val digest = MessageDigest.getInstance("SHA-256")
             digest.update(unsignedModulus(clientKey))
             digest.update(unsignedBytes(clientKey.publicExponent))
             digest.update(unsignedModulus(serverKey))
             digest.update(unsignedBytes(serverKey.publicExponent))
-            digest.update(pinBytes, 2, pinBytes.size - 2)
+            digest.update(pinBytes, nonceOffset, pinBytes.size - nonceOffset)
             return digest.digest()
         }
 
@@ -903,7 +944,11 @@ class AndroidTvRemoteClient(
 
         private fun unsignedBytes(bi: BigInteger): ByteArray {
             val raw = bi.toByteArray()
-            return if (raw.size > 1 && raw[0] == 0.toByte()) raw.copyOfRange(1, raw.size) else raw
+            var start = 0
+            while (start < raw.size - 1 && raw[start] == 0.toByte()) {
+                start++
+            }
+            return if (start == 0) raw else raw.copyOfRange(start, raw.size)
         }
 
         internal fun buildSelfSignedX509(kp: KeyPair): X509Certificate {

@@ -181,4 +181,30 @@ class ExampleUnitTest {
             }
         }
     }
+
+    @Test
+    fun `tv remote resolvePairingSecret matches 1-byte and 2-byte nonce variants`() {
+        val clientId = com.example.transport.wifi.AndroidTvRemoteClient.generateClientIdentity()
+        val serverId = com.example.transport.wifi.AndroidTvRemoteClient.generateClientIdentity()
+        val clientKey = clientId.certificate.publicKey as java.security.interfaces.RSAPublicKey
+        val serverKey = serverId.certificate.publicKey as java.security.interfaces.RSAPublicKey
+
+        // Variant 1: 2-byte checksum + 1-byte nonce
+        val expectedNonce1 = com.example.transport.wifi.AndroidTvRemoteClient.computePairingSecret(
+            clientKey, serverKey, byteArrayOf(0x00, 0x00, 0x3A), nonceOffset = 2
+        )
+        val pinNonce1 = byteArrayOf(expectedNonce1[0], expectedNonce1[1], 0x3A)
+        val res1 = com.example.transport.wifi.AndroidTvRemoteClient.resolvePairingSecret(clientKey, serverKey, pinNonce1)
+        assertTrue(res1.checksumMatch)
+        assertArrayEquals(expectedNonce1, res1.secret)
+
+        // Variant 2: 1-byte checksum + 2-byte nonce (code[:2] + code[2:])
+        val expectedNonce2 = com.example.transport.wifi.AndroidTvRemoteClient.computePairingSecret(
+            clientKey, serverKey, byteArrayOf(0x00, 0x4F, 0x91.toByte()), nonceOffset = 1
+        )
+        val pinNonce2 = byteArrayOf(expectedNonce2[0], 0x4F, 0x91.toByte())
+        val res2 = com.example.transport.wifi.AndroidTvRemoteClient.resolvePairingSecret(clientKey, serverKey, pinNonce2)
+        assertTrue(res2.checksumMatch)
+        assertArrayEquals(expectedNonce2, res2.secret)
+    }
 }
