@@ -104,13 +104,20 @@ class ExampleUnitTest {
             needClientAuth = true
         }
         val serverSeenClientCert = java.util.concurrent.atomic.AtomicReference<java.security.cert.X509Certificate?>()
+        val serverError = java.util.concurrent.atomic.AtomicReference<Throwable?>()
         val serverThread = Thread {
-            runCatching {
+            try {
                 val accepted = serverSocket.accept() as javax.net.ssl.SSLSocket
                 accepted.use { s ->
                     s.startHandshake()
+                    val b = s.inputStream.read()
+                    assertEquals(0x42, b)
                     serverSeenClientCert.set(s.session.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate)
+                    s.outputStream.write(0x43)
+                    s.outputStream.flush()
                 }
+            } catch (t: Throwable) {
+                serverError.set(t)
             }
         }
         serverThread.start()
@@ -118,6 +125,10 @@ class ExampleUnitTest {
         val clientSock = clientCtx.socketFactory.createSocket("127.0.0.1", serverSocket.localPort) as javax.net.ssl.SSLSocket
         clientSock.use { s ->
             s.startHandshake()
+            s.outputStream.write(0x42)
+            s.outputStream.flush()
+            assertEquals(0x43, s.inputStream.read())
+
             val localCert = s.session.localCertificates?.firstOrNull() as? java.security.cert.X509Certificate
             val remoteCert = s.session.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate
             assertEquals(clientIdentity.certificate, localCert)
@@ -139,8 +150,9 @@ class ExampleUnitTest {
             assertEquals(displayedPin[0], clientComputed[0])
             assertEquals(displayedPin[1], clientComputed[1])
         }
-        serverThread.join(3000)
+        serverThread.join(5000)
         serverSocket.close()
+        serverError.get()?.let { throw AssertionError("Server mTLS handshake failed", it) }
         assertEquals(clientIdentity.certificate, serverSeenClientCert.get())
     }
 }
