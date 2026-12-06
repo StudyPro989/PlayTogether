@@ -82,4 +82,32 @@ class ExampleRobolectricTest {
         assertTrue(fields.containsKey(3))
         assertEquals(-1, client.parseFirstVarintField(fields[8]!!, 1))
     }
+
+    @Test
+    fun `tv remote persists client certificate and completes mTLS secret agreement`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val clientA = com.example.transport.wifi.AndroidTvRemoteClient(context, scope) { _, _, _ -> }
+        val clientB = com.example.transport.wifi.AndroidTvRemoteClient(context, scope) { _, _, _ -> }
+
+        val idA = clientA.getOrCreateClientCertificate()
+        val idB = clientB.getOrCreateClientCertificate()
+        assertEquals(idA.certificate, idB.certificate)
+        assertEquals(idA.privateKey, idB.privateKey)
+
+        // Generate independent self-signed cert via a second temp client dir to simulate the TV server cert
+        val tvKpg = java.security.KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+        val tvKp = tvKpg.generateKeyPair()
+        val tvKey = tvKp.public as java.security.interfaces.RSAPublicKey
+        val clientKey = idA.certificate.publicKey as java.security.interfaces.RSAPublicKey
+
+        val nonce = byteArrayOf(0x5A)
+        val expectedSecret = clientA.computePairingSecret(clientKey, tvKey, byteArrayOf(0x00, 0x00, nonce[0]))
+        val displayedPinBytes = byteArrayOf(expectedSecret[0], expectedSecret[1], nonce[0])
+        val recomputed = clientB.computePairingSecret(clientKey, tvKey, displayedPinBytes)
+
+        assertTrue(expectedSecret.contentEquals(recomputed))
+        assertEquals(displayedPinBytes[0], recomputed[0])
+        assertEquals(displayedPinBytes[1], recomputed[1])
+    }
 }

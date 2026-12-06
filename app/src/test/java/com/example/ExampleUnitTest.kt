@@ -75,4 +75,72 @@ class ExampleUnitTest {
         assertEquals(desc.size, idx)
         assertEquals(0, openCollections)
     }
+
+    @Test
+    fun `tv remote loopback mTLS delivers client cert and matches pairing secret`() {
+        val clientIdentity = com.example.transport.wifi.AndroidTvRemoteClient.generateClientIdentity()
+        val tvIdentity = com.example.transport.wifi.AndroidTvRemoteClient.generateClientIdentity()
+
+        val clientCtx = com.example.transport.wifi.AndroidTvRemoteClient.createSslContextForIdentity(clientIdentity)
+
+        // Build standard PKCS12 server SSLContext representing Android TV port 6467
+        val serverKs = java.security.KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry("tv", tvIdentity.privateKey, CharArray(0), arrayOf(tvIdentity.certificate))
+        }
+        val serverKmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(serverKs, CharArray(0))
+        }
+        val trustAll = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        })
+        val serverCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+            init(serverKmf.keyManagers, trustAll, java.security.SecureRandom())
+        }
+
+        val serverSocket = (serverCtx.serverSocketFactory.createServerSocket(0) as javax.net.ssl.SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val serverSeenClientCert = java.util.concurrent.atomic.AtomicReference<java.security.cert.X509Certificate?>()
+        val serverThread = Thread {
+            runCatching {
+                val accepted = serverSocket.accept() as javax.net.ssl.SSLSocket
+                accepted.use { s ->
+                    s.startHandshake()
+                    serverSeenClientCert.set(s.session.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate)
+                }
+            }
+        }
+        serverThread.start()
+
+        val clientSock = clientCtx.socketFactory.createSocket("127.0.0.1", serverSocket.localPort) as javax.net.ssl.SSLSocket
+        clientSock.use { s ->
+            s.startHandshake()
+            val localCert = s.session.localCertificates?.firstOrNull() as? java.security.cert.X509Certificate
+            val remoteCert = s.session.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate
+            assertEquals(clientIdentity.certificate, localCert)
+            assertEquals(tvIdentity.certificate, remoteCert)
+
+            val nonce = byteArrayOf(0x7E)
+            val tvExpected = com.example.transport.wifi.AndroidTvRemoteClient.computePairingSecret(
+                clientKey = localCert!!.publicKey as java.security.interfaces.RSAPublicKey,
+                serverKey = remoteCert!!.publicKey as java.security.interfaces.RSAPublicKey,
+                pinBytes = byteArrayOf(0x00, 0x00, nonce[0])
+            )
+            val displayedPin = byteArrayOf(tvExpected[0], tvExpected[1], nonce[0])
+            val clientComputed = com.example.transport.wifi.AndroidTvRemoteClient.computePairingSecret(
+                clientKey = localCert.publicKey as java.security.interfaces.RSAPublicKey,
+                serverKey = remoteCert.publicKey as java.security.interfaces.RSAPublicKey,
+                pinBytes = displayedPin
+            )
+            assertArrayEquals(tvExpected, clientComputed)
+            assertEquals(displayedPin[0], clientComputed[0])
+            assertEquals(displayedPin[1], clientComputed[1])
+        }
+        serverThread.join(3000)
+        serverSocket.close()
+        assertEquals(clientIdentity.certificate, serverSeenClientCert.get())
+    }
 }

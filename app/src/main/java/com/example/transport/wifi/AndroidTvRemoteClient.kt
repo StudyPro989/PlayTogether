@@ -27,22 +27,27 @@ import java.io.OutputStream
 import java.math.BigInteger
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
-import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
 import java.util.concurrent.atomic.AtomicInteger
-import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
+import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
 
 enum class TvRemoteKey(val keyCode: Int, val label: String) {
@@ -97,6 +102,9 @@ class AndroidTvRemoteClient(
     private var wifiLock: WifiManager.WifiLock? = null
     private val sessionGeneration = AtomicInteger(0)
     private val remoteWriteLock = Any()
+    private val certLock = Any()
+    @Volatile
+    private var cachedIdentity: ClientIdentity? = null
 
     fun startDiscovery() {
         if (!DeviceCapabilityChecker.isWifiConnected(context)) {
@@ -284,6 +292,7 @@ class AndroidTvRemoteClient(
 
             // Allow idle wait while the user reads the 6-character code on the TV screen
             socket.soTimeout = 0
+            acquireWifiLock()
 
             if (sessionGeneration.get() != myGeneration) {
                 closePairingSocket()
@@ -299,8 +308,9 @@ class AndroidTvRemoteClient(
         } catch (t: Throwable) {
             if (sessionGeneration.get() != myGeneration) return
             closePairingSocket()
+            releaseWifiLock()
             _connectionState.value = TransportConnectionState.Error(
-                message = "Could not connect to Android TV Remote service at $host.",
+                message = "Could not connect to Android TV Remote service at $host (${t.message ?: t.javaClass.simpleName}).",
                 recoveryHint = "Ensure Android TV / Google TV is awake on the same Wi-Fi network and supports Google TV Remote v2."
             )
             onLog("TvRemoteV2", "Pairing handshake error: ${t.message}", true)
@@ -312,7 +322,7 @@ class AndroidTvRemoteClient(
         if (cleanPin.length < 4) {
             _connectionState.value = TransportConnectionState.Error(
                 message = "Enter the full code shown on your TV.",
-                recoveryHint = "Check your TV screen for the 6-character alphanumeric code."
+                recoveryHint = "Check your TV screen for the 6-character hex code."
             )
             return
         }
@@ -321,22 +331,28 @@ class AndroidTvRemoteClient(
         pairingJob?.cancel()
         pairingJob = scope.launch(Dispatchers.IO) {
             try {
-                val sock = pairingSocket ?: throw IllegalStateException("Pairing socket closed")
-                val serverCert = pairingServerCert ?: throw IllegalStateException("Missing TV cert")
-                val clientCert = getOrCreateClientCertificate().certificate
+                val sock = pairingSocket ?: throw IllegalStateException("Pairing socket closed before verification")
+                if (sock.isClosed) throw IllegalStateException("TV closed pairing connection while waiting for code")
+                val serverCert = pairingServerCert ?: throw IllegalStateException("Missing TV certificate")
+                val localCert = sock.session.localCertificates?.firstOrNull() as? X509Certificate
+                if (localCert == null) {
+                    throw IllegalStateException("Phone TLS client certificate was not sent during pairing handshake")
+                }
 
-                val clientKey = clientCert.publicKey as RSAPublicKey
-                val serverKey = serverCert.publicKey as RSAPublicKey
+                val clientKey = localCert.publicKey as? RSAPublicKey
+                    ?: throw IllegalStateException("Unsupported client key type: ${localCert.publicKey.algorithm}")
+                val serverKey = serverCert.publicKey as? RSAPublicKey
+                    ?: throw IllegalStateException("Unsupported TV key type: ${serverCert.publicKey.algorithm}")
                 val pinBytes = hexToBytes(cleanPin)
-                if (pinBytes.size < 3) throw IllegalArgumentException("Invalid hex PIN")
+                if (pinBytes.size < 3) throw IllegalArgumentException("PIN must be 6 hex characters")
 
-                val digest = MessageDigest.getInstance("SHA-256")
-                digest.update(unsignedModulus(clientKey))
-                digest.update(unsignedBytes(clientKey.publicExponent))
-                digest.update(unsignedModulus(serverKey))
-                digest.update(unsignedBytes(serverKey.publicExponent))
-                digest.update(pinBytes, 2, pinBytes.size - 2)
-                val secret = digest.digest()
+                val secret = computePairingSecret(clientKey, serverKey, pinBytes)
+                val checksumMatch = secret.size >= 2 && secret[0] == pinBytes[0] && secret[1] == pinBytes[1]
+                onLog(
+                    "TvRemoteV2",
+                    "Computed pairing secret (checksumMatch=$checksumMatch, pinPrefix=${cleanPin.take(4)})",
+                    !checksumMatch
+                )
 
                 sock.soTimeout = 10_000
                 val pairingSecretMsg = buildPairingMessage(
@@ -345,10 +361,16 @@ class AndroidTvRemoteClient(
                 )
                 writeVarintFrame(sock.outputStream, pairingSecretMsg)
                 val secretAck = readVarintFrame(sock.inputStream)
-                    ?: throw IllegalStateException("TV closed pairing channel without PairingSecretAck")
+                    ?: throw IllegalStateException(
+                        if (!checksumMatch) {
+                            "Pairing code mismatch — check the 6-character code on your TV and try again"
+                        } else {
+                            "TV closed pairing channel without PairingSecretAck"
+                        }
+                    )
                 val ackStatus = parseFirstVarintField(secretAck, 2)
                 if (ackStatus != null && ackStatus != 200) {
-                    throw IllegalStateException("TV rejected pairing code (status=$ackStatus)")
+                    throw IllegalStateException("TV rejected pairing code (status=$ackStatus, checksumMatch=$checksumMatch)")
                 }
                 closePairingSocket()
                 if (sessionGeneration.get() != myGeneration) return@launch
@@ -362,6 +384,7 @@ class AndroidTvRemoteClient(
                     opened = tryOpenRemoteSession(pendingHost, pendingName, myGeneration)
                 }
                 if (!opened && sessionGeneration.get() == myGeneration) {
+                    releaseWifiLock()
                     _connectionState.value = TransportConnectionState.Error(
                         message = "Pairing succeeded, but remote session port 6466 did not open.",
                         recoveryHint = "Try tapping the TV again to connect."
@@ -370,14 +393,22 @@ class AndroidTvRemoteClient(
             } catch (t: Throwable) {
                 if (sessionGeneration.get() != myGeneration) return@launch
                 closePairingSocket()
+                releaseWifiLock()
+                val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
                 _connectionState.value = TransportConnectionState.Error(
-                    message = "Pairing failed: invalid PIN or TV rejected connection.",
-                    recoveryHint = "Retry pairing and enter the exact 6-character code from your TV."
+                    message = "Pairing failed: $detail",
+                    recoveryHint = "Tap Connect / Pair Remote again and enter the new 6-character code from your TV."
                 )
-                onLog("TvRemoteV2", "PIN verification failed: ${t.message}", true)
+                onLog("TvRemoteV2", "PIN verification failed: $detail", true)
             }
         }
     }
+
+    internal fun computePairingSecret(
+        clientKey: RSAPublicKey,
+        serverKey: RSAPublicKey,
+        pinBytes: ByteArray
+    ): ByteArray = Companion.computePairingSecret(clientKey, serverKey, pinBytes)
 
     private fun tryOpenRemoteSession(host: String, tvName: String, myGeneration: Int): Boolean {
         return try {
@@ -764,113 +795,169 @@ class AndroidTvRemoteClient(
         }
     }
 
-    private fun unsignedModulus(key: RSAPublicKey): ByteArray = unsignedBytes(key.modulus)
+    internal fun createSslContext(): SSLContext = createSslContextForIdentity(getOrCreateClientCertificate())
 
-    private fun unsignedBytes(bi: BigInteger): ByteArray {
-        val raw = bi.toByteArray()
-        return if (raw.size > 1 && raw[0] == 0.toByte()) raw.copyOfRange(1, raw.size) else raw
-    }
+    internal fun getOrCreateClientCertificate(): ClientIdentity {
+        cachedIdentity?.let { return it }
+        synchronized(certLock) {
+            cachedIdentity?.let { return it }
+            val keyFile = File(context.filesDir, "playtogether_tv_key.pk8")
+            val certFile = File(context.filesDir, "playtogether_tv_cert.der")
+            if (keyFile.exists() && certFile.exists()) {
+                val loaded = runCatching {
+                    val keyBytes = keyFile.readBytes()
+                    val certBytes = certFile.readBytes()
+                    val privateKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+                    val cert = CertificateFactory.getInstance("X.509")
+                        .generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+                    ClientIdentity(privateKey, cert)
+                }.getOrNull()
+                if (loaded != null) {
+                    cachedIdentity = loaded
+                    return loaded
+                }
+            }
 
-    // ---- Self-signed X.509 mTLS Certificate Management ----
-    private data class ClientIdentity(val privateKey: PrivateKey, val certificate: X509Certificate)
-
-    private fun createSslContext(): SSLContext {
-        val identity = getOrCreateClientCertificate()
-        val ks = KeyStore.getInstance("PKCS12")
-        ks.load(null, null)
-        ks.setKeyEntry("playtogether", identity.privateKey, CharArray(0), arrayOf(identity.certificate))
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-        kmf.init(ks, CharArray(0))
-
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
-
-        return SSLContext.getInstance("TLS").apply {
-            init(kmf.keyManagers, trustAll, SecureRandom())
+            val identity = generateClientIdentity()
+            runCatching {
+                keyFile.writeBytes(identity.privateKey.encoded)
+                certFile.writeBytes(identity.certificate.encoded)
+            }.onFailure {
+                onLog("TvRemoteV2", "Warning: could not persist client cert to disk: ${it.message}", true)
+            }
+            cachedIdentity = identity
+            return identity
         }
     }
 
-    private fun getOrCreateClientCertificate(): ClientIdentity {
-        val file = File(context.filesDir, "playtogether_tv_remote.p12")
-        val pass = "playtogether".toCharArray()
-        if (file.exists()) {
-            runCatching {
-                val ks = KeyStore.getInstance("PKCS12")
-                file.inputStream().use { ks.load(it, pass) }
-                val key = ks.getKey("client", pass) as PrivateKey
-                val cert = ks.getCertificate("client") as X509Certificate
-                return ClientIdentity(key, cert)
+    internal data class ClientIdentity(val privateKey: PrivateKey, val certificate: X509Certificate)
+
+    companion object {
+        internal fun computePairingSecret(
+            clientKey: RSAPublicKey,
+            serverKey: RSAPublicKey,
+            pinBytes: ByteArray
+        ): ByteArray {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(unsignedModulus(clientKey))
+            digest.update(unsignedBytes(clientKey.publicExponent))
+            digest.update(unsignedModulus(serverKey))
+            digest.update(unsignedBytes(serverKey.publicExponent))
+            digest.update(pinBytes, 2, pinBytes.size - 2)
+            return digest.digest()
+        }
+
+        internal fun generateClientIdentity(): ClientIdentity {
+            val kpg = KeyPairGenerator.getInstance("RSA")
+            kpg.initialize(2048)
+            val kp = kpg.generateKeyPair()
+            val cert = buildSelfSignedX509(kp)
+            return ClientIdentity(kp.private, cert)
+        }
+
+        internal fun createSslContextForIdentity(identity: ClientIdentity): SSLContext {
+            val keyManager = object : X509ExtendedKeyManager() {
+                private val alias = "playtogether"
+
+                override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
+                    if (keyType == null || keyType.startsWith("RSA", ignoreCase = true)) arrayOf(alias) else null
+
+                override fun chooseClientAlias(
+                    keyTypes: Array<out String>?,
+                    issuers: Array<out Principal>?,
+                    socket: Socket?
+                ): String? {
+                    val supportsRsa = keyTypes == null || keyTypes.any { it.startsWith("RSA", ignoreCase = true) }
+                    return if (supportsRsa) alias else null
+                }
+
+                override fun chooseEngineClientAlias(
+                    keyTypes: Array<out String>?,
+                    issuers: Array<out Principal>?,
+                    engine: SSLEngine?
+                ): String? {
+                    val supportsRsa = keyTypes == null || keyTypes.any { it.startsWith("RSA", ignoreCase = true) }
+                    return if (supportsRsa) alias else null
+                }
+
+                override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
+                override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? = null
+                override fun getCertificateChain(alias: String?): Array<X509Certificate>? =
+                    if (alias == this.alias) arrayOf(identity.certificate) else null
+                override fun getPrivateKey(alias: String?): PrivateKey? =
+                    if (alias == this.alias) identity.privateKey else null
+            }
+
+            val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            })
+
+            return SSLContext.getInstance("TLS").apply {
+                init(arrayOf<KeyManager>(keyManager), trustAll, SecureRandom())
             }
         }
 
-        val kpg = KeyPairGenerator.getInstance("RSA")
-        kpg.initialize(2048)
-        val kp = kpg.generateKeyPair()
-        val cert = buildSelfSignedX509(kp)
+        private fun unsignedModulus(key: RSAPublicKey): ByteArray = unsignedBytes(key.modulus)
 
-        runCatching {
-            val ks = KeyStore.getInstance("PKCS12")
-            ks.load(null, null)
-            ks.setKeyEntry("client", kp.private, pass, arrayOf(cert))
-            file.outputStream().use { ks.store(it, pass) }
+        private fun unsignedBytes(bi: BigInteger): ByteArray {
+            val raw = bi.toByteArray()
+            return if (raw.size > 1 && raw[0] == 0.toByte()) raw.copyOfRange(1, raw.size) else raw
         }
-        return ClientIdentity(kp.private, cert)
-    }
 
-    private fun buildSelfSignedX509(kp: KeyPair): X509Certificate {
-        val serial = BigInteger(64, SecureRandom()).abs().let { if (it == BigInteger.ZERO) BigInteger.ONE else it }
-        val cnBytes = "PlayTogether".toByteArray(Charsets.UTF_8)
-        val rdn = derSeq(derSet(derSeq(derOid(byteArrayOf(0x55, 0x04, 0x03)) + derTag(0x0C, cnBytes))))
-        val now = Date(System.currentTimeMillis() - 86_400_000L)
-        val expiry = Date(System.currentTimeMillis() + 315_360_000_000L) // ~10 years
-        val validity = derSeq(derUtcTime(now) + derUtcTime(expiry))
-        val sha256WithRsaAlg = derSeq(
-            derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)) +
-                byteArrayOf(0x05, 0x00)
-        )
-        val tbsCert = derSeq(
-            derTag(0xA0, derInteger(BigInteger.valueOf(2))) +
-                derInteger(serial) +
-                sha256WithRsaAlg +
-                rdn +
-                validity +
-                rdn +
-                kp.public.encoded
-        )
-        val sig = Signature.getInstance("SHA256withRSA").apply {
-            initSign(kp.private)
-            update(tbsCert)
-        }.sign()
-        val fullCertDer = derSeq(tbsCert + sha256WithRsaAlg + derBitString(sig))
-        val cf = CertificateFactory.getInstance("X.509")
-        return cf.generateCertificate(ByteArrayInputStream(fullCertDer)) as X509Certificate
-    }
-
-    private fun derTag(tag: Int, content: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        out.write(tag)
-        val len = content.size
-        when {
-            len < 128 -> out.write(len)
-            len <= 0xFF -> { out.write(0x81); out.write(len) }
-            else -> { out.write(0x82); out.write(len ushr 8); out.write(len and 0xFF) }
+        internal fun buildSelfSignedX509(kp: KeyPair): X509Certificate {
+            val serial = BigInteger(64, SecureRandom()).abs().let { if (it == BigInteger.ZERO) BigInteger.ONE else it }
+            val cnBytes = "PlayTogether".toByteArray(Charsets.UTF_8)
+            val rdn = derSeq(derSet(derSeq(derOid(byteArrayOf(0x55, 0x04, 0x03)) + derTag(0x0C, cnBytes))))
+            val now = Date(System.currentTimeMillis() - 86_400_000L)
+            val expiry = Date(System.currentTimeMillis() + 315_360_000_000L) // ~10 years
+            val validity = derSeq(derUtcTime(now) + derUtcTime(expiry))
+            val sha256WithRsaAlg = derSeq(
+                derOid(byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)) +
+                    byteArrayOf(0x05, 0x00)
+            )
+            val tbsCert = derSeq(
+                derTag(0xA0, derInteger(BigInteger.valueOf(2))) +
+                    derInteger(serial) +
+                    sha256WithRsaAlg +
+                    rdn +
+                    validity +
+                    rdn +
+                    kp.public.encoded
+            )
+            val sig = Signature.getInstance("SHA256withRSA").apply {
+                initSign(kp.private)
+                update(tbsCert)
+            }.sign()
+            val fullCertDer = derSeq(tbsCert + sha256WithRsaAlg + derBitString(sig))
+            val cf = CertificateFactory.getInstance("X.509")
+            return cf.generateCertificate(ByteArrayInputStream(fullCertDer)) as X509Certificate
         }
-        out.write(content)
-        return out.toByteArray()
-    }
 
-    private fun derSeq(content: ByteArray) = derTag(0x30, content)
-    private fun derSet(content: ByteArray) = derTag(0x31, content)
-    private fun derOid(bytes: ByteArray) = derTag(0x06, bytes)
-    private fun derInteger(value: BigInteger) = derTag(0x02, value.toByteArray())
-    private fun derBitString(bytes: ByteArray) = derTag(0x03, byteArrayOf(0x00) + bytes)
-    private fun derUtcTime(date: Date): ByteArray {
-        val fmt = java.text.SimpleDateFormat("yyMMddHHmmss'Z'", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        private fun derTag(tag: Int, content: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(tag)
+            val len = content.size
+            when {
+                len < 128 -> out.write(len)
+                len <= 0xFF -> { out.write(0x81); out.write(len) }
+                else -> { out.write(0x82); out.write(len ushr 8); out.write(len and 0xFF) }
+            }
+            out.write(content)
+            return out.toByteArray()
         }
-        return derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+
+        private fun derSeq(content: ByteArray) = derTag(0x30, content)
+        private fun derSet(content: ByteArray) = derTag(0x31, content)
+        private fun derOid(bytes: ByteArray) = derTag(0x06, bytes)
+        private fun derInteger(value: BigInteger) = derTag(0x02, value.toByteArray())
+        private fun derBitString(bytes: ByteArray) = derTag(0x03, byteArrayOf(0x00) + bytes)
+        private fun derUtcTime(date: Date): ByteArray {
+            val fmt = java.text.SimpleDateFormat("yyMMddHHmmss'Z'", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            return derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        }
     }
 }
