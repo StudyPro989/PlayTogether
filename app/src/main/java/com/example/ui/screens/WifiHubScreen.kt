@@ -160,6 +160,7 @@ fun WifiHubScreen(
                 2 -> TvRemoteTab(
                     viewModel = viewModel,
                     initialHost = prefs.lastTvRemoteHost,
+                    onOpenBluetooth = onOpenBluetooth,
                     onOpenController = {
                         viewModel.setControllerMode(ControllerMode.TV_REMOTE)
                         onOpenController()
@@ -467,6 +468,7 @@ private fun BrowserBridgeTab(
 private fun TvRemoteTab(
     viewModel: PlayTogetherViewModel,
     initialHost: String,
+    onOpenBluetooth: () -> Unit,
     onOpenController: () -> Unit
 ) {
     val ext = LocalPlayTogetherColors.current
@@ -500,10 +502,20 @@ private fun TvRemoteTab(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Uses the local Android TV Remote v2 interface (_androidtvremote2._tcp). Provides D-Pad, OK, Back, Home, and Menu navigation ONLY. This is NOT a full gamepad and does not support analog sticks or ABXY.",
+                    "Uses the Android TV Remote v2 interface (_androidtvremote2._tcp) to send D-Pad, OK, Back, Home, Menu, and key-based controls. Many TV games require a physical gamepad device—pair via Bluetooth HID to play all gamepad games and use dual analog sticks.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onOpenBluetooth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("tv_remote_switch_bluetooth_button")
+                ) {
+                    Text("Switch to Bluetooth HID for Full Games")
+                }
             }
         }
 

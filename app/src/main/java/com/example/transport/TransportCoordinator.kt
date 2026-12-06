@@ -5,6 +5,7 @@ import com.example.data.model.CompatibilityCheckItem
 import com.example.data.model.ConnectionAvailability
 import com.example.data.model.ControllerButtonBit
 import com.example.data.model.ControllerInputState
+import com.example.data.model.ControllerMode
 import com.example.data.model.DiagnosticLogEntry
 import com.example.data.model.DpadDirection
 import com.example.data.model.TransportConnectionState
@@ -16,6 +17,7 @@ import com.example.transport.bluetooth.BondedBluetoothPeer
 import com.example.transport.bluetooth.HidReportEncoder
 import com.example.transport.wifi.AndroidTvRemoteClient
 import com.example.transport.wifi.BrowserBridgeServer
+import com.example.transport.wifi.TvRemoteDirection
 import com.example.transport.wifi.TvRemoteKey
 import com.example.transport.wifi.WifiCompanionClient
 import kotlinx.coroutines.CoroutineScope
@@ -86,8 +88,8 @@ class TransportCoordinator(private val context: Context) {
         }
     }.stateIn(scope, SharingStarted.Eagerly, TransportConnectionState.Idle)
 
-    private var lastRemoteDpad: DpadDirection = DpadDirection.NEUTRAL
-    private var lastRemoteMask: Int = 0
+    private val heldRemoteKeys = mutableSetOf<TvRemoteKey>()
+    private val remoteKeyStateLock = Any()
     private var serviceStarted = false
 
     init {
@@ -198,7 +200,8 @@ class TransportCoordinator(private val context: Context) {
         input: ControllerInputState,
         playerSlot: Int,
         deadZonePercent: Int,
-        sensitivity: Float
+        sensitivity: Float,
+        controllerMode: ControllerMode = ControllerMode.DUAL_STICK
     ) {
         _lastInputState.value = input
         val report = HidReportEncoder.encodeReport(input, deadZonePercent, sensitivity)
@@ -214,36 +217,39 @@ class TransportCoordinator(private val context: Context) {
             browserBridge.sendInput(input, playerSlot, deadZonePercent, sensitivity)
         }
         if (tvRemoteState.value is TransportConnectionState.Connected) {
-            dispatchTvRemoteNavigationEdges(input)
+            dispatchTvRemoteState(input, controllerMode, deadZonePercent)
         }
     }
 
-    private fun dispatchTvRemoteNavigationEdges(input: ControllerInputState) {
-        if (input.dpad != lastRemoteDpad && input.dpad != DpadDirection.NEUTRAL) {
-            val key = when (input.dpad) {
-                DpadDirection.NORTH, DpadDirection.NORTH_EAST, DpadDirection.NORTH_WEST -> TvRemoteKey.DPAD_UP
-                DpadDirection.SOUTH, DpadDirection.SOUTH_EAST, DpadDirection.SOUTH_WEST -> TvRemoteKey.DPAD_DOWN
-                DpadDirection.WEST -> TvRemoteKey.DPAD_LEFT
-                DpadDirection.EAST -> TvRemoteKey.DPAD_RIGHT
-                DpadDirection.NEUTRAL -> null
-            }
-            key?.let { tvRemote.sendKey(it) }
+    private fun dispatchTvRemoteState(
+        input: ControllerInputState,
+        controllerMode: ControllerMode,
+        deadZonePercent: Int
+    ) {
+        val desired = resolveTvRemoteKeys(input, controllerMode, deadZonePercent)
+        val toRelease: List<TvRemoteKey>
+        val toPress: List<TvRemoteKey>
+        synchronized(remoteKeyStateLock) {
+            toRelease = (heldRemoteKeys - desired).toList()
+            toPress = (desired - heldRemoteKeys).toList()
+            heldRemoteKeys.clear()
+            heldRemoteKeys.addAll(desired)
         }
-        lastRemoteDpad = input.dpad
-
-        val newlyPressed = input.buttonMask and lastRemoteMask.inv()
-        if ((newlyPressed and ControllerButtonBit.A) != 0) tvRemote.sendKey(TvRemoteKey.DPAD_CENTER)
-        if ((newlyPressed and ControllerButtonBit.B) != 0) tvRemote.sendKey(TvRemoteKey.BACK)
-        if ((newlyPressed and ControllerButtonBit.MENU) != 0) tvRemote.sendKey(TvRemoteKey.MENU)
-        if ((newlyPressed and ControllerButtonBit.SELECT) != 0) tvRemote.sendKey(TvRemoteKey.HOME)
-        lastRemoteMask = input.buttonMask
+        toRelease.forEach { tvRemote.sendKeyDirection(it, TvRemoteDirection.END_LONG) }
+        toPress.forEach { tvRemote.sendKeyDirection(it, TvRemoteDirection.START_LONG) }
     }
 
     fun flushNeutralState(playerSlot: Int) {
         _lastInputState.value = ControllerInputState()
         _lastEncodedHex.value = HidReportEncoder.formatHex(HidReportEncoder.neutralReport())
-        lastRemoteDpad = DpadDirection.NEUTRAL
-        lastRemoteMask = 0
+        val toRelease: List<TvRemoteKey>
+        synchronized(remoteKeyStateLock) {
+            toRelease = heldRemoteKeys.toList()
+            heldRemoteKeys.clear()
+        }
+        if (tvRemoteState.value is TransportConnectionState.Connected) {
+            toRelease.forEach { tvRemote.sendKeyDirection(it, TvRemoteDirection.END_LONG) }
+        }
         bluetoothEngine.sendNeutralZeroReport()
         wifiCompanion.sendNeutralZero(playerSlot)
         browserBridge.sendNeutralZero(playerSlot)
@@ -278,5 +284,50 @@ class TransportCoordinator(private val context: Context) {
             ControllerSessionService.stop(context)
         }
         scope.cancel()
+    }
+
+    companion object {
+        internal fun resolveTvRemoteKeys(
+            input: ControllerInputState,
+            controllerMode: ControllerMode,
+            deadZonePercent: Int = 12
+        ): Set<TvRemoteKey> = buildSet {
+            when (input.dpad) {
+                DpadDirection.NORTH -> add(TvRemoteKey.DPAD_UP)
+                DpadDirection.SOUTH -> add(TvRemoteKey.DPAD_DOWN)
+                DpadDirection.WEST -> add(TvRemoteKey.DPAD_LEFT)
+                DpadDirection.EAST -> add(TvRemoteKey.DPAD_RIGHT)
+                DpadDirection.NORTH_EAST -> { add(TvRemoteKey.DPAD_UP); add(TvRemoteKey.DPAD_RIGHT) }
+                DpadDirection.NORTH_WEST -> { add(TvRemoteKey.DPAD_UP); add(TvRemoteKey.DPAD_LEFT) }
+                DpadDirection.SOUTH_EAST -> { add(TvRemoteKey.DPAD_DOWN); add(TvRemoteKey.DPAD_RIGHT) }
+                DpadDirection.SOUTH_WEST -> { add(TvRemoteKey.DPAD_DOWN); add(TvRemoteKey.DPAD_LEFT) }
+                DpadDirection.NEUTRAL -> Unit
+            }
+
+            if (controllerMode != ControllerMode.TV_REMOTE) {
+                val threshold = maxOf(0.35f, deadZonePercent.coerceIn(0, 45) / 100f + 0.15f)
+                if (input.leftX < -threshold) add(TvRemoteKey.DPAD_LEFT)
+                if (input.leftX > threshold) add(TvRemoteKey.DPAD_RIGHT)
+                if (input.leftY < -threshold) add(TvRemoteKey.DPAD_UP)
+                if (input.leftY > threshold) add(TvRemoteKey.DPAD_DOWN)
+
+                if ((input.buttonMask and ControllerButtonBit.A) != 0) add(TvRemoteKey.BUTTON_A)
+                if ((input.buttonMask and ControllerButtonBit.B) != 0) add(TvRemoteKey.BUTTON_B)
+                if ((input.buttonMask and ControllerButtonBit.X) != 0) add(TvRemoteKey.BUTTON_X)
+                if ((input.buttonMask and ControllerButtonBit.Y) != 0) add(TvRemoteKey.BUTTON_Y)
+                if ((input.buttonMask and ControllerButtonBit.L1) != 0) add(TvRemoteKey.BUTTON_L1)
+                if ((input.buttonMask and ControllerButtonBit.R1) != 0) add(TvRemoteKey.BUTTON_R1)
+                if ((input.buttonMask and ControllerButtonBit.L2) != 0) add(TvRemoteKey.BUTTON_L2)
+                if ((input.buttonMask and ControllerButtonBit.R2) != 0) add(TvRemoteKey.BUTTON_R2)
+                if ((input.buttonMask and ControllerButtonBit.START) != 0) add(TvRemoteKey.BUTTON_START)
+                if ((input.buttonMask and ControllerButtonBit.SELECT) != 0) add(TvRemoteKey.BUTTON_SELECT)
+                if ((input.buttonMask and ControllerButtonBit.MENU) != 0) add(TvRemoteKey.MENU)
+            } else {
+                if ((input.buttonMask and ControllerButtonBit.A) != 0) add(TvRemoteKey.DPAD_CENTER)
+                if ((input.buttonMask and ControllerButtonBit.B) != 0) add(TvRemoteKey.BACK)
+                if ((input.buttonMask and ControllerButtonBit.SELECT) != 0) add(TvRemoteKey.HOME)
+                if ((input.buttonMask and ControllerButtonBit.MENU) != 0) add(TvRemoteKey.MENU)
+            }
+        }
     }
 }

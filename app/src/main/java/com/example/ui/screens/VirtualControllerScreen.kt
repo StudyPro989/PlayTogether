@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
@@ -105,6 +107,7 @@ fun VirtualControllerScreen(
     }
     var showProfileMenu by remember { mutableStateOf(false) }
     var showModeSwitcher by remember { mutableStateOf(false) }
+    var dismissedRemoteHint by remember { mutableStateOf(false) }
     val controllerMode = prefs.controllerMode
     val controllerModel = prefs.controllerModel
 
@@ -400,6 +403,10 @@ fun VirtualControllerScreen(
                 )
             }
 
+            val showTvRemoteGamepadNotice = connected?.transport == TransportType.WIFI_TV_REMOTE &&
+                controllerMode != ControllerMode.TV_REMOTE &&
+                !dismissedRemoteHint
+
             if (controllerMode == ControllerMode.TV_REMOTE) {
                 TvNavigationControllerLayout(
                     buttonAccent = buttonAccent,
@@ -495,8 +502,89 @@ fun VirtualControllerScreen(
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 84.dp, bottom = 16.dp, start = 14.dp, end = 14.dp)
+                        .padding(
+                            top = if (showTvRemoteGamepadNotice) 136.dp else 84.dp,
+                            bottom = 16.dp,
+                            start = 14.dp,
+                            end = 14.dp
+                        )
                 )
+            }
+
+            if (showTvRemoteGamepadNotice) {
+                Surface(
+                    modifier = Modifier
+                        .align(if (isLandscape) Alignment.BottomCenter else Alignment.TopCenter)
+                        .padding(
+                            top = if (isLandscape) 0.dp else 88.dp,
+                            bottom = if (isLandscape) 6.dp else 0.dp,
+                            start = 12.dp,
+                            end = 12.dp
+                        )
+                        .testTag("controller_tv_remote_gamepad_notice"),
+                    shape = RoundedCornerShape(999.dp),
+                    color = ext.cardSurface.copy(alpha = 0.94f),
+                    border = BorderStroke(1.dp, ext.warningAmber.copy(alpha = 0.7f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isLandscape) "Wi-Fi TV Remote: D-Pad & keys only" else "TV Remote: keys only",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.warningAmber,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    releaseAllInputs()
+                                    onOpenBluetooth()
+                                }
+                                .testTag("controller_switch_to_bt_banner_button"),
+                            shape = RoundedCornerShape(999.dp),
+                            color = ext.electricBlue.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, ext.electricBlue)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Bluetooth,
+                                    contentDescription = "Switch to Bluetooth HID",
+                                    tint = ext.cyan,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "Use Bluetooth",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ext.cyan
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { dismissedRemoteHint = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("controller_dismiss_bt_banner_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss hint",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

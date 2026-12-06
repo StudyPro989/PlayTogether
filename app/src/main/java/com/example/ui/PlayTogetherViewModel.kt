@@ -190,12 +190,14 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun submitControllerInput(input: ControllerInputState) {
+        val prefs = userPreferences.value
         val profile = activeProfile.value?.profile ?: DefaultProfilePresets.defaultDualStickProfile()
         transport.submitInput(
             input = input,
-            playerSlot = userPreferences.value.preferredPlayerSlot,
+            playerSlot = prefs.preferredPlayerSlot,
             deadZonePercent = profile.deadZonePercent,
-            sensitivity = profile.joystickSensitivity
+            sensitivity = profile.joystickSensitivity,
+            controllerMode = prefs.controllerMode
         )
     }
 

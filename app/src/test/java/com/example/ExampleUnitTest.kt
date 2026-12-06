@@ -269,4 +269,36 @@ class ExampleUnitTest {
         assertEquals("LB", com.example.data.model.ControllerModel.XBOX_SERIES.l1Label)
         assertEquals("RT", com.example.data.model.ControllerModel.XBOX_SERIES.r2Label)
     }
+
+    @Test
+    fun `tv remote resolves full game keys and analog stick directions in gamepad modes`() {
+        val gameInput = ControllerInputState(
+            leftX = 0.85f,
+            leftY = -0.80f,
+            buttonMask = ControllerButtonBit.A or ControllerButtonBit.X or ControllerButtonBit.L1 or ControllerButtonBit.START
+        )
+        val gameKeys = com.example.transport.TransportCoordinator.resolveTvRemoteKeys(
+            input = gameInput,
+            controllerMode = com.example.data.model.ControllerMode.DUAL_STICK
+        )
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.DPAD_RIGHT))
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.DPAD_UP))
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.BUTTON_A))
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.BUTTON_X))
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.BUTTON_L1))
+        assertTrue(gameKeys.contains(com.example.transport.wifi.TvRemoteKey.BUTTON_START))
+
+        val navInput = ControllerInputState(
+            dpad = DpadDirection.SOUTH_EAST,
+            buttonMask = ControllerButtonBit.A or ControllerButtonBit.B
+        )
+        val navKeys = com.example.transport.TransportCoordinator.resolveTvRemoteKeys(
+            input = navInput,
+            controllerMode = com.example.data.model.ControllerMode.TV_REMOTE
+        )
+        assertTrue(navKeys.contains(com.example.transport.wifi.TvRemoteKey.DPAD_DOWN))
+        assertTrue(navKeys.contains(com.example.transport.wifi.TvRemoteKey.DPAD_RIGHT))
+        assertTrue(navKeys.contains(com.example.transport.wifi.TvRemoteKey.DPAD_CENTER))
+        assertTrue(navKeys.contains(com.example.transport.wifi.TvRemoteKey.BACK))
+    }
 }

@@ -41,6 +41,7 @@ import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
@@ -50,6 +51,12 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
 
+enum class TvRemoteDirection(val protoValue: Int) {
+    START_LONG(1),
+    END_LONG(2),
+    SHORT(3)
+}
+
 enum class TvRemoteKey(val keyCode: Int, val label: String) {
     DPAD_UP(19, "Up"),
     DPAD_DOWN(20, "Down"),
@@ -58,7 +65,18 @@ enum class TvRemoteKey(val keyCode: Int, val label: String) {
     DPAD_CENTER(23, "OK"),
     BACK(4, "Back"),
     HOME(3, "Home"),
-    MENU(82, "Menu")
+    MENU(82, "Menu"),
+    BUTTON_A(96, "A"),
+    BUTTON_B(97, "B"),
+    BUTTON_X(99, "X"),
+    BUTTON_Y(100, "Y"),
+    BUTTON_L1(102, "L1"),
+    BUTTON_R1(103, "R1"),
+    BUTTON_L2(104, "L2"),
+    BUTTON_R2(105, "R2"),
+    BUTTON_START(108, "Start"),
+    BUTTON_SELECT(109, "Select"),
+    BUTTON_MODE(110, "Mode")
 }
 
 /**
@@ -102,6 +120,7 @@ class AndroidTvRemoteClient(
     private var wifiLock: WifiManager.WifiLock? = null
     private val sessionGeneration = AtomicInteger(0)
     private val remoteWriteLock = Any()
+    private val remoteWriteExecutor = Executors.newSingleThreadExecutor()
     private val certLock = Any()
     @Volatile
     private var cachedIdentity: ClientIdentity? = null
@@ -566,28 +585,31 @@ class AndroidTvRemoteClient(
         }
     }
 
-    fun sendKey(key: TvRemoteKey): Boolean {
+    fun sendKey(key: TvRemoteKey): Boolean = sendKeyDirection(key, TvRemoteDirection.SHORT)
+
+    fun sendKeyDirection(key: TvRemoteKey, direction: TvRemoteDirection): Boolean {
         val out = remoteOut ?: return false
         val myGeneration = sessionGeneration.get()
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                // RemoteMessage.remoteKeyInject (field 10): keyCode=1, direction=2 (3=SHORT)
-                val keyInject = encodeVarintField(1, key.keyCode) + encodeVarintField(2, 3)
-                val frame = encodeBytesField(10, keyInject)
-                synchronized(remoteWriteLock) {
-                    writeVarintFrame(out, frame)
-                }
-            }.onFailure {
-                onLog("TvRemoteV2", "Failed to send ${key.label}: ${it.message}", true)
-                if (sessionGeneration.get() == myGeneration) {
-                    disconnectInternal(resetStateToIdle = false)
-                    _connectionState.value = TransportConnectionState.Error(
-                        message = "Lost connection to $pendingName while sending ${key.label}.",
-                        recoveryHint = "Ensure your TV is awake on the same Wi-Fi network and reconnect."
-                    )
+        runCatching {
+            remoteWriteExecutor.execute {
+                if (sessionGeneration.get() != myGeneration) return@execute
+                runCatching {
+                    val frame = encodeRemoteKeyInjectFrame(key.keyCode, direction.protoValue)
+                    synchronized(remoteWriteLock) {
+                        writeVarintFrame(out, frame)
+                    }
+                }.onFailure {
+                    onLog("TvRemoteV2", "Failed to send ${key.label} (${direction.name}): ${it.message}", true)
+                    if (sessionGeneration.get() == myGeneration) {
+                        disconnectInternal(resetStateToIdle = false)
+                        _connectionState.value = TransportConnectionState.Error(
+                            message = "Lost connection to $pendingName while sending ${key.label}.",
+                            recoveryHint = "Ensure your TV is awake on the same Wi-Fi network and reconnect."
+                        )
+                    }
                 }
             }
-        }
+        }.onFailure { return false }
         return true
     }
 
@@ -617,6 +639,7 @@ class AndroidTvRemoteClient(
     fun release() {
         stopDiscovery()
         disconnect()
+        remoteWriteExecutor.shutdownNow()
     }
 
     @Suppress("DEPRECATION")
@@ -708,6 +731,11 @@ class AndroidTvRemoteClient(
         writeVarint(out, bytes.size)
         out.write(bytes)
         return out.toByteArray()
+    }
+
+    internal fun encodeRemoteKeyInjectFrame(keyCode: Int, directionValue: Int): ByteArray {
+        val keyInject = encodeVarintField(1, keyCode) + encodeVarintField(2, directionValue)
+        return encodeBytesField(10, keyInject)
     }
 
     internal fun parseProtobufFields(bytes: ByteArray): Map<Int, ByteArray> {
