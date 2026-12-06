@@ -87,13 +87,13 @@ fun PlayTogetherApp(viewModel: PlayTogetherViewModel = viewModel()) {
             composable(PlayTogetherRoutes.DASHBOARD) {
                 DashboardScreen(
                     viewModel = viewModel,
-                    onOpenBluetooth = { navController.navigate(PlayTogetherRoutes.BLUETOOTH) },
-                    onOpenWifiHub = { navController.navigate(PlayTogetherRoutes.WIFI_HUB) },
-                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) },
-                    onOpenCustomizer = { navController.navigate(PlayTogetherRoutes.CUSTOMIZER) },
-                    onOpenCompatibility = { navController.navigate(PlayTogetherRoutes.COMPATIBILITY) },
-                    onOpenDiagnosticsHelp = { navController.navigate(PlayTogetherRoutes.DIAGNOSTICS) },
-                    onOpenSettings = { navController.navigate(PlayTogetherRoutes.SETTINGS) }
+                    onOpenBluetooth = { navController.navigate(PlayTogetherRoutes.BLUETOOTH) { launchSingleTop = true } },
+                    onOpenWifiHub = { navController.navigate(PlayTogetherRoutes.WIFI_HUB) { launchSingleTop = true } },
+                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) { launchSingleTop = true } },
+                    onOpenCustomizer = { navController.navigate(PlayTogetherRoutes.CUSTOMIZER) { launchSingleTop = true } },
+                    onOpenCompatibility = { navController.navigate(PlayTogetherRoutes.COMPATIBILITY) { launchSingleTop = true } },
+                    onOpenDiagnosticsHelp = { navController.navigate(PlayTogetherRoutes.DIAGNOSTICS) { launchSingleTop = true } },
+                    onOpenSettings = { navController.navigate(PlayTogetherRoutes.SETTINGS) { launchSingleTop = true } }
                 )
             }
 
@@ -101,8 +101,8 @@ fun PlayTogetherApp(viewModel: PlayTogetherViewModel = viewModel()) {
                 BluetoothSetupScreen(
                     viewModel = viewModel,
                     onBack = { navController.popBackStack() },
-                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) },
-                    onOpenWifiHub = { navController.navigate(PlayTogetherRoutes.WIFI_HUB) }
+                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) { launchSingleTop = true } },
+                    onOpenWifiHub = { navController.navigate(PlayTogetherRoutes.WIFI_HUB) { launchSingleTop = true } }
                 )
             }
 
@@ -110,8 +110,8 @@ fun PlayTogetherApp(viewModel: PlayTogetherViewModel = viewModel()) {
                 WifiHubScreen(
                     viewModel = viewModel,
                     onBack = { navController.popBackStack() },
-                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) },
-                    onOpenBluetooth = { navController.navigate(PlayTogetherRoutes.BLUETOOTH) }
+                    onOpenController = { navController.navigate(PlayTogetherRoutes.CONTROLLER) { launchSingleTop = true } },
+                    onOpenBluetooth = { navController.navigate(PlayTogetherRoutes.BLUETOOTH) { launchSingleTop = true } }
                 )
             }
 
@@ -119,7 +119,12 @@ fun PlayTogetherApp(viewModel: PlayTogetherViewModel = viewModel()) {
                 VirtualControllerScreen(
                     viewModel = viewModel,
                     onBack = { navController.popBackStack() },
-                    onOpenCustomizer = { navController.navigate(PlayTogetherRoutes.CUSTOMIZER) }
+                    onOpenCustomizer = { navController.navigate(PlayTogetherRoutes.CUSTOMIZER) { launchSingleTop = true } },
+                    onOpenBluetooth = { navController.navigate(PlayTogetherRoutes.BLUETOOTH) { launchSingleTop = true } },
+                    onOpenWifiHubTab = { tabIndex ->
+                        viewModel.selectWifiTab(tabIndex)
+                        navController.navigate(PlayTogetherRoutes.WIFI_HUB) { launchSingleTop = true }
+                    }
                 )
             }
 

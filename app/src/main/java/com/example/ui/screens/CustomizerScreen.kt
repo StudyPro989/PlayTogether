@@ -69,10 +69,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.ControlElementEntity
 import com.example.data.local.DefaultProfilePresets
 import com.example.data.model.ControlType
+import com.example.data.model.ControllerModel
 import com.example.ui.PlayTogetherViewModel
 import com.example.ui.components.AnalogJoystickControl
+import com.example.ui.components.ControllerShellBackdrop
 import com.example.ui.components.DpadControl
+import com.example.ui.components.GamepadRoundButton
 import com.example.ui.components.NeonGamingCard
+import com.example.ui.components.resolveFaceButtonVisual
+import com.example.ui.components.stickAccentColorFor
 import com.example.ui.theme.LocalPlayTogetherColors
 import kotlin.math.roundToInt
 
@@ -83,8 +88,10 @@ fun CustomizerScreen(
     onBack: () -> Unit
 ) {
     val ext = LocalPlayTogetherColors.current
+    val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
     val profiles by viewModel.allProfiles.collectAsStateWithLifecycle()
     val activeProfileWithElements by viewModel.activeProfile.collectAsStateWithLifecycle()
+    val activeModel = prefs.controllerModel
 
     var editingProfile by remember { mutableStateOf(DefaultProfilePresets.defaultDualStickProfile()) }
     var editingElements by remember { mutableStateOf(DefaultProfilePresets.dualStickConsoleElements()) }
@@ -153,6 +160,25 @@ fun CustomizerScreen(
                 }
             }
 
+            // Controller Model Selector Strip
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Controller Model", style = MaterialTheme.typography.labelLarge, color = ext.cyan)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ControllerModel.entries, key = { it.name }) { model ->
+                            FilterChip(
+                                selected = model == activeModel,
+                                onClick = { viewModel.setControllerModel(model) },
+                                label = { Text(model.displayName) },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("customizer_model_chip_${model.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+            }
+
             // Live Interactive Preview Canvas (16:9 miniature landscape controller)
             item {
                 NeonGamingCard(accentColor = ext.cyan) {
@@ -177,6 +203,7 @@ fun CustomizerScreen(
                             .clip(MaterialTheme.shapes.medium)
                             .background(ext.canvas)
                     ) {
+                        ControllerShellBackdrop(model = activeModel)
                         val density = LocalDensity.current
                         val canvasW = with(density) { maxWidth.toPx() }
                         val canvasH = with(density) { maxHeight.toPx() }
@@ -222,7 +249,7 @@ fun CustomizerScreen(
                                     ControlType.LEFT_STICK, ControlType.RIGHT_STICK -> AnalogJoystickControl(
                                         label = if (type == ControlType.LEFT_STICK) "L" else "R",
                                         sizeDp = baseDp,
-                                        accentColor = if (isSelected) ext.cyan else Color(editingProfile.buttonColorHex),
+                                        accentColor = if (isSelected) ext.cyan else stickAccentColorFor(type == ControlType.LEFT_STICK, activeModel, ext),
                                         opacity = editingProfile.buttonOpacity,
                                         deadZonePercent = editingProfile.deadZonePercent,
                                         onMove = { _, _ -> },
@@ -230,23 +257,37 @@ fun CustomizerScreen(
                                     )
                                     ControlType.DPAD -> DpadControl(
                                         sizeDp = baseDp,
-                                        accentColor = if (isSelected) ext.cyan else Color(editingProfile.buttonColorHex),
+                                        accentColor = if (isSelected) ext.cyan else Color(activeModel.accentHex),
                                         opacity = editingProfile.buttonOpacity,
                                         hapticsEnabled = false,
                                         onDirectionChanged = {},
                                         enabled = false
                                     )
+                                    ControlType.BTN_A, ControlType.BTN_B, ControlType.BTN_X, ControlType.BTN_Y -> {
+                                        val visual = resolveFaceButtonVisual(type, activeModel, Color(editingProfile.buttonColorHex), ext)
+                                        GamepadRoundButton(
+                                            label = visual.label,
+                                            sizeDp = baseDp,
+                                            accentColor = if (isSelected) ext.cyan else visual.accentColor,
+                                            opacity = editingProfile.buttonOpacity,
+                                            hapticsEnabled = false,
+                                            onPressedChange = {},
+                                            enabled = false,
+                                            glyph = visual.glyph,
+                                            containerColor = visual.containerColor
+                                        )
+                                    }
                                     else -> Surface(
                                         modifier = Modifier.size(baseDp),
                                         shape = CircleShape,
-                                        color = Color(editingProfile.buttonColorHex).copy(alpha = 0.25f),
+                                        color = Color(activeModel.accentHex).copy(alpha = 0.25f),
                                         border = BorderStroke(
                                             width = if (isSelected) 2.dp else 1.dp,
-                                            color = if (isSelected) ext.cyan else Color(editingProfile.buttonColorHex)
+                                            color = if (isSelected) ext.cyan else Color(activeModel.accentHex)
                                         )
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
-                                            Text(type.label, style = MaterialTheme.typography.labelSmall)
+                                            Text(activeModel.buttonLabelFor(type), style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
                                 }

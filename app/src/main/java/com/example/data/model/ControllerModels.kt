@@ -27,6 +27,186 @@ enum class ProfileLayoutType(val displayName: String) {
     CUSTOM("Custom Layout")
 }
 
+enum class ControllerMode(
+    val shortLabel: String,
+    val displayName: String,
+    val subtitle: String
+) {
+    DUAL_STICK(
+        shortLabel = "Dual-Stick",
+        displayName = "Dual-Stick Gamepad",
+        subtitle = "Full console layout with L/R analog sticks, D-Pad & triggers"
+    ),
+    ARCADE_DPAD(
+        shortLabel = "Arcade D-Pad",
+        displayName = "Arcade D-Pad",
+        subtitle = "Compact D-Pad, ABXY & shoulder buttons without sticks"
+    ),
+    TV_REMOTE(
+        shortLabel = "TV Remote",
+        displayName = "TV Navigation Remote",
+        subtitle = "Focused D-Pad, OK, Back, Home & Menu navigation"
+    )
+}
+
+enum class StickTopology {
+    SYMMETRICAL,
+    ASYMMETRICAL,
+    CLASSIC_DPAD
+}
+
+enum class FaceButtonStyle {
+    ABXY,
+    PLAYSTATION,
+    RETRO_SNES
+}
+
+enum class ControllerModel(
+    val shortLabel: String,
+    val displayName: String,
+    val subtitle: String,
+    val topology: StickTopology,
+    val faceStyle: FaceButtonStyle,
+    val defaultMode: ControllerMode,
+    val accentHex: Long,
+    val secondaryAccentHex: Long,
+    val shellPrimaryHex: Long,
+    val shellSecondaryHex: Long,
+    val l1Label: String,
+    val l2Label: String,
+    val r1Label: String,
+    val r2Label: String,
+    val selectLabel: String,
+    val menuLabel: String,
+    val startLabel: String
+) {
+    PLAYTOGETHER_NEON(
+        shortLabel = "Neon",
+        displayName = "PlayTogether Neon",
+        subtitle = "Asymmetric dual sticks with Electric Blue & Cyan ABXY",
+        topology = StickTopology.ASYMMETRICAL,
+        faceStyle = FaceButtonStyle.ABXY,
+        defaultMode = ControllerMode.DUAL_STICK,
+        accentHex = 0xFF2979FFL,
+        secondaryAccentHex = 0xFF00E5FFL,
+        shellPrimaryHex = 0xFF162038L,
+        shellSecondaryHex = 0xFF0B0E17L,
+        l1Label = "L1",
+        l2Label = "L2",
+        r1Label = "R1",
+        r2Label = "R2",
+        selectLabel = "Select",
+        menuLabel = "Menu",
+        startLabel = "Start"
+    ),
+    PS5_DUALSENSE(
+        shortLabel = "PS5",
+        displayName = "PS5 DualSense",
+        subtitle = "Symmetrical lower sticks, geometric △○✕□ buttons & lightbar",
+        topology = StickTopology.SYMMETRICAL,
+        faceStyle = FaceButtonStyle.PLAYSTATION,
+        defaultMode = ControllerMode.DUAL_STICK,
+        accentHex = 0xFF38BDF8L,
+        secondaryAccentHex = 0xFF60A5FAL,
+        shellPrimaryHex = 0xFFCBD5E1L,
+        shellSecondaryHex = 0xFF0F172AL,
+        l1Label = "L1",
+        l2Label = "L2",
+        r1Label = "R1",
+        r2Label = "R2",
+        selectLabel = "Create",
+        menuLabel = "PS",
+        startLabel = "Options"
+    ),
+    PS4_DUALSHOCK(
+        shortLabel = "PS4",
+        displayName = "PS4 DualShock",
+        subtitle = "Symmetrical PlayStation sticks, obsidian shell & △○✕□ glyphs",
+        topology = StickTopology.SYMMETRICAL,
+        faceStyle = FaceButtonStyle.PLAYSTATION,
+        defaultMode = ControllerMode.DUAL_STICK,
+        accentHex = 0xFF3B82F6L,
+        secondaryAccentHex = 0xFF93C5FDL,
+        shellPrimaryHex = 0xFF1E293BL,
+        shellSecondaryHex = 0xFF090D16L,
+        l1Label = "L1",
+        l2Label = "L2",
+        r1Label = "R1",
+        r2Label = "R2",
+        selectLabel = "Share",
+        menuLabel = "PS",
+        startLabel = "Options"
+    ),
+    XBOX_SERIES(
+        shortLabel = "Xbox",
+        displayName = "Xbox Series X|S",
+        subtitle = "Offset thumbsticks, Velocity Green guide & LB/LT RB/RT",
+        topology = StickTopology.ASYMMETRICAL,
+        faceStyle = FaceButtonStyle.ABXY,
+        defaultMode = ControllerMode.DUAL_STICK,
+        accentHex = 0xFF22C55EL,
+        secondaryAccentHex = 0xFF107C10L,
+        shellPrimaryHex = 0xFF1F2421L,
+        shellSecondaryHex = 0xFF0B0D0CL,
+        l1Label = "LB",
+        l2Label = "LT",
+        r1Label = "RB",
+        r2Label = "RT",
+        selectLabel = "View",
+        menuLabel = "Xbox",
+        startLabel = "Menu"
+    ),
+    SWITCH_PRO(
+        shortLabel = "Switch",
+        displayName = "Switch Pro",
+        subtitle = "Asymmetric Neon Blue & Red sticks with L/ZL R/ZR triggers",
+        topology = StickTopology.ASYMMETRICAL,
+        faceStyle = FaceButtonStyle.ABXY,
+        defaultMode = ControllerMode.DUAL_STICK,
+        accentHex = 0xFF00C3E3L,
+        secondaryAccentHex = 0xFFFF4554L,
+        shellPrimaryHex = 0xFF232730L,
+        shellSecondaryHex = 0xFF12151BL,
+        l1Label = "L",
+        l2Label = "ZL",
+        r1Label = "R",
+        r2Label = "ZR",
+        selectLabel = "Minus",
+        menuLabel = "Home",
+        startLabel = "Plus"
+    ),
+    RETRO_SNES(
+        shortLabel = "Retro",
+        displayName = "Retro SNES",
+        subtitle = "Stickless 16-bit D-Pad & plum/lilac buttons with L/R shoulders",
+        topology = StickTopology.CLASSIC_DPAD,
+        faceStyle = FaceButtonStyle.RETRO_SNES,
+        defaultMode = ControllerMode.ARCADE_DPAD,
+        accentHex = 0xFF8B5CF6L,
+        secondaryAccentHex = 0xFFC4B5FDL,
+        shellPrimaryHex = 0xFF4B5563L,
+        shellSecondaryHex = 0xFF1F2937L,
+        l1Label = "L",
+        l2Label = "L2",
+        r1Label = "R",
+        r2Label = "R2",
+        selectLabel = "Select",
+        menuLabel = "Mode",
+        startLabel = "Start"
+    );
+
+    fun buttonLabelFor(type: ControlType): String = when (type) {
+        ControlType.L1 -> l1Label
+        ControlType.L2 -> l2Label
+        ControlType.R1 -> r1Label
+        ControlType.R2 -> r2Label
+        ControlType.SELECT -> selectLabel
+        ControlType.MENU -> menuLabel
+        ControlType.START -> startLabel
+        else -> type.label
+    }
+}
+
 enum class DpadDirection(val hidValue: Byte, val label: String) {
     NEUTRAL(0x00, "Center"),
     NORTH(0x01, "Up"),

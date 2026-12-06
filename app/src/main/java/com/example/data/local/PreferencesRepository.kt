@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.ControllerMode
+import com.example.data.model.ControllerModel
 import com.example.data.model.WifiCompanionProtocol
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -27,7 +29,9 @@ data class AppUserPreferences(
     val lastCompanionHost: String = "",
     val lastCompanionPort: Int = 9090,
     val lastCompanionProtocol: WifiCompanionProtocol = WifiCompanionProtocol.WEBSOCKET_JSON,
-    val lastTvRemoteHost: String = ""
+    val lastTvRemoteHost: String = "",
+    val controllerMode: ControllerMode = ControllerMode.DUAL_STICK,
+    val controllerModel: ControllerModel = ControllerModel.PLAYTOGETHER_NEON
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -43,6 +47,8 @@ class PreferencesRepository(private val context: Context) {
         val LAST_COMPANION_PORT = intPreferencesKey("last_companion_port")
         val LAST_COMPANION_PROTOCOL = stringPreferencesKey("last_companion_protocol")
         val LAST_TV_REMOTE_HOST = stringPreferencesKey("last_tv_remote_host")
+        val CONTROLLER_MODE = stringPreferencesKey("controller_mode")
+        val CONTROLLER_MODEL = stringPreferencesKey("controller_model")
     }
 
     val preferencesFlow: Flow<AppUserPreferences> = context.playTogetherDataStore.data.map { prefs ->
@@ -52,6 +58,12 @@ class PreferencesRepository(private val context: Context) {
         val protocol = prefs[Keys.LAST_COMPANION_PROTOCOL]?.let { name ->
             WifiCompanionProtocol.entries.firstOrNull { it.name == name }
         } ?: WifiCompanionProtocol.WEBSOCKET_JSON
+        val controllerMode = prefs[Keys.CONTROLLER_MODE]?.let { name ->
+            ControllerMode.entries.firstOrNull { it.name == name }
+        } ?: ControllerMode.DUAL_STICK
+        val controllerModel = prefs[Keys.CONTROLLER_MODEL]?.let { name ->
+            ControllerModel.entries.firstOrNull { it.name == name }
+        } ?: ControllerModel.PLAYTOGETHER_NEON
 
         AppUserPreferences(
             themeMode = theme,
@@ -63,8 +75,18 @@ class PreferencesRepository(private val context: Context) {
             lastCompanionHost = prefs[Keys.LAST_COMPANION_HOST] ?: "",
             lastCompanionPort = prefs[Keys.LAST_COMPANION_PORT] ?: 9090,
             lastCompanionProtocol = protocol,
-            lastTvRemoteHost = prefs[Keys.LAST_TV_REMOTE_HOST] ?: ""
+            lastTvRemoteHost = prefs[Keys.LAST_TV_REMOTE_HOST] ?: "",
+            controllerMode = controllerMode,
+            controllerModel = controllerModel
         )
+    }
+
+    suspend fun setControllerMode(mode: ControllerMode) {
+        context.playTogetherDataStore.edit { it[Keys.CONTROLLER_MODE] = mode.name }
+    }
+
+    suspend fun setControllerModel(model: ControllerModel) {
+        context.playTogetherDataStore.edit { it[Keys.CONTROLLER_MODEL] = model.name }
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {

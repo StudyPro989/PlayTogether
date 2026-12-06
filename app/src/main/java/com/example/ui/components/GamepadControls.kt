@@ -30,6 +30,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
@@ -356,6 +359,14 @@ private fun angleToDpadDirection(dx: Float, dy: Float): DpadDirection {
     }
 }
 
+enum class FaceButtonGlyph {
+    TEXT,
+    PS_CROSS,
+    PS_CIRCLE,
+    PS_SQUARE,
+    PS_TRIANGLE
+}
+
 @Composable
 fun GamepadRoundButton(
     label: String,
@@ -365,7 +376,9 @@ fun GamepadRoundButton(
     hapticsEnabled: Boolean,
     onPressedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    glyph: FaceButtonGlyph = FaceButtonGlyph.TEXT,
+    containerColor: Color? = null
 ) {
     val ext = LocalPlayTogetherColors.current
     val haptics = LocalHapticFeedback.current
@@ -377,15 +390,22 @@ fun GamepadRoundButton(
         }
     }
 
+    val glyphColor = if (isPressed) Color.White else accentColor
+    val bgColor = if (isPressed) {
+        accentColor.copy(alpha = 0.45f)
+    } else {
+        containerColor ?: ext.controlWell
+    }
+
     Surface(
         modifier = modifier
-            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .then(if (enabled) Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp) else Modifier)
             .size(sizeDp)
             .scale(if (isPressed) 0.91f else 1.0f)
             .alpha(opacity.coerceIn(0.35f, 1f))
             .then(
                 if (enabled) {
-                    Modifier.pointerInput(label) {
+                    Modifier.pointerInput(label, glyph) {
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -406,16 +426,77 @@ fun GamepadRoundButton(
                 }
             ),
         shape = CircleShape,
-        color = if (isPressed) accentColor.copy(alpha = 0.42f) else ext.controlWell,
-        border = BorderStroke(if (isPressed) 2.5.dp else 1.5.dp, accentColor.copy(alpha = if (isPressed) 1f else 0.72f))
+        color = bgColor,
+        border = BorderStroke(if (isPressed) 2.5.dp else 1.5.dp, accentColor.copy(alpha = if (isPressed) 1f else 0.78f))
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = if (isPressed) Color.White else accentColor
-            )
+            if (glyph == FaceButtonGlyph.TEXT) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = glyphColor
+                )
+            } else {
+                Canvas(modifier = Modifier.fillMaxSize().padding(sizeDp * 0.24f)) {
+                    val strokePx = (size.minDimension * 0.14f).coerceAtLeast(1.5.dp.toPx())
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val r = size.minDimension * 0.36f
+                    when (glyph) {
+                        FaceButtonGlyph.PS_CROSS -> {
+                            drawLine(
+                                color = glyphColor,
+                                start = Offset(cx - r, cy - r),
+                                end = Offset(cx + r, cy + r),
+                                strokeWidth = strokePx,
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = glyphColor,
+                                start = Offset(cx + r, cy - r),
+                                end = Offset(cx - r, cy + r),
+                                strokeWidth = strokePx,
+                                cap = StrokeCap.Round
+                            )
+                        }
+                        FaceButtonGlyph.PS_CIRCLE -> {
+                            drawCircle(
+                                color = glyphColor,
+                                radius = r,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = strokePx)
+                            )
+                        }
+                        FaceButtonGlyph.PS_SQUARE -> {
+                            drawRoundRect(
+                                color = glyphColor,
+                                topLeft = Offset(cx - r * 0.92f, cy - r * 0.92f),
+                                size = Size(r * 1.84f, r * 1.84f),
+                                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                                style = Stroke(width = strokePx, join = StrokeJoin.Round)
+                            )
+                        }
+                        FaceButtonGlyph.PS_TRIANGLE -> {
+                            val top = Offset(cx, cy - r * 0.95f)
+                            val bottomLeft = Offset(cx - r * 0.96f, cy + r * 0.78f)
+                            val bottomRight = Offset(cx + r * 0.96f, cy + r * 0.78f)
+                            val path = Path().apply {
+                                moveTo(top.x, top.y)
+                                lineTo(bottomRight.x, bottomRight.y)
+                                lineTo(bottomLeft.x, bottomLeft.y)
+                                close()
+                            }
+                            drawPath(
+                                path = path,
+                                color = glyphColor,
+                                style = Stroke(width = strokePx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+                            )
+                        }
+                        FaceButtonGlyph.TEXT -> Unit
+                    }
+                }
+            }
         }
     }
 }

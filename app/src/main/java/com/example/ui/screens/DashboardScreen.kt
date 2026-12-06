@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Bluetooth
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.CompatibilityStatus
 import com.example.data.model.ConnectionAvailability
+import com.example.data.model.ControllerMode
+import com.example.data.model.ControllerModel
 import com.example.data.model.TransportConnectionState
 import com.example.ui.PlayTogetherViewModel
 import com.example.ui.components.AvailabilityBadge
@@ -180,7 +185,55 @@ fun DashboardScreen(
                                 color = if (connectedState != null) ext.verifiedGreen else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Controller Mode",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ControllerMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = prefs.controllerMode == mode,
+                                    onClick = { viewModel.setControllerMode(mode) },
+                                    label = { Text(mode.shortLabel) },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("dashboard_mode_chip_${mode.name.lowercase()}")
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Controller Model",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ControllerModel.entries.forEach { model ->
+                                FilterChip(
+                                    selected = prefs.controllerModel == model,
+                                    onClick = { viewModel.setControllerModel(model) },
+                                    label = { Text(model.displayName) },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("dashboard_model_chip_${model.name.lowercase()}")
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -392,7 +445,7 @@ fun DashboardScreen(
                                 Column {
                                     Text("Controller Customization", style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        "Active profile: ${activeProfile?.profile?.name ?: "Console Dual-Stick"}",
+                                        "Model: ${prefs.controllerModel.displayName} • ${activeProfile?.profile?.name ?: "Console Dual-Stick"}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

@@ -207,4 +207,66 @@ class ExampleUnitTest {
         assertTrue(res2.checksumMatch)
         assertArrayEquals(expectedNonce2, res2.secret)
     }
+
+    @Test
+    fun `controller modes expose distinct labels and TV remote inputs encode cleanly`() {
+        val modes = com.example.data.model.ControllerMode.entries
+        assertEquals(3, modes.size)
+        assertEquals(
+            setOf("Dual-Stick", "Arcade D-Pad", "TV Remote"),
+            modes.map { it.shortLabel }.toSet()
+        )
+        assertTrue(modes.all { it.displayName.isNotBlank() && it.subtitle.isNotBlank() })
+
+        // Verify TV Remote layout inputs (D-Pad + OK(A), Back(B), Home(SELECT), Menu(MENU))
+        // produce accurate HID report bytes with zeroed analog sticks.
+        val tvNavMask = ControllerButtonBit.A or ControllerButtonBit.B or
+            ControllerButtonBit.SELECT or ControllerButtonBit.MENU
+        val tvNavState = ControllerInputState(
+            dpad = DpadDirection.WEST,
+            buttonMask = tvNavMask
+        )
+        val report = HidReportEncoder.encodeReport(tvNavState)
+        assertEquals(DpadDirection.WEST.hidValue, report[0])
+        assertEquals((tvNavMask and 0xFF).toByte(), report[1])
+        assertEquals(((tvNavMask ushr 8) and 0xFF).toByte(), report[2])
+        assertEquals(0.toByte(), report[3])
+        assertEquals(0.toByte(), report[4])
+        assertEquals(0.toByte(), report[5])
+        assertEquals(0.toByte(), report[6])
+    }
+
+    @Test
+    fun `controller models include PS5 DualSense and produce distinct ergonomic layouts`() {
+        val models = com.example.data.model.ControllerModel.entries
+        assertTrue(models.contains(com.example.data.model.ControllerModel.PS5_DUALSENSE))
+        assertTrue(models.contains(com.example.data.model.ControllerModel.PS4_DUALSHOCK))
+        assertTrue(models.contains(com.example.data.model.ControllerModel.XBOX_SERIES))
+        assertTrue(models.contains(com.example.data.model.ControllerModel.SWITCH_PRO))
+        assertTrue(models.contains(com.example.data.model.ControllerModel.RETRO_SNES))
+
+        // PS5 DualSense: Symmetrical lower sticks, D-Pad positioned higher on the left than Left Stick
+        val ps5Elements = com.example.data.local.DefaultProfilePresets.elementsForModel(
+            com.example.data.model.ControllerModel.PS5_DUALSENSE
+        ).associateBy { it.controlType }
+        val ps5LeftStick = ps5Elements.getValue(com.example.data.model.ControlType.LEFT_STICK.name)
+        val ps5RightStick = ps5Elements.getValue(com.example.data.model.ControlType.RIGHT_STICK.name)
+        val ps5Dpad = ps5Elements.getValue(com.example.data.model.ControlType.DPAD.name)
+        assertEquals(ps5LeftStick.offsetYFraction, ps5RightStick.offsetYFraction, 0.001f)
+        assertTrue(ps5Dpad.offsetYFraction < ps5LeftStick.offsetYFraction)
+        assertEquals("Create", com.example.data.model.ControllerModel.PS5_DUALSENSE.selectLabel)
+        assertEquals("Options", com.example.data.model.ControllerModel.PS5_DUALSENSE.startLabel)
+
+        // Xbox Series: Asymmetrical offset sticks (Left Stick higher than D-Pad and Right Stick)
+        val xboxElements = com.example.data.local.DefaultProfilePresets.elementsForModel(
+            com.example.data.model.ControllerModel.XBOX_SERIES
+        ).associateBy { it.controlType }
+        val xboxLeftStick = xboxElements.getValue(com.example.data.model.ControlType.LEFT_STICK.name)
+        val xboxRightStick = xboxElements.getValue(com.example.data.model.ControlType.RIGHT_STICK.name)
+        val xboxDpad = xboxElements.getValue(com.example.data.model.ControlType.DPAD.name)
+        assertTrue(xboxLeftStick.offsetYFraction < xboxDpad.offsetYFraction)
+        assertTrue(xboxLeftStick.offsetYFraction < xboxRightStick.offsetYFraction)
+        assertEquals("LB", com.example.data.model.ControllerModel.XBOX_SERIES.l1Label)
+        assertEquals("RT", com.example.data.model.ControllerModel.XBOX_SERIES.r2Label)
+    }
 }

@@ -1,5 +1,8 @@
 package com.example.data.local
 
+import com.example.data.model.ControllerModel
+import com.example.data.model.ProfileLayoutType
+import com.example.data.model.StickTopology
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,6 +28,35 @@ class ControllerRepository(private val dao: ControllerProfileDao) {
 
     suspend fun setActiveProfile(profileId: Long) {
         dao.setActiveProfile(profileId)
+    }
+
+    suspend fun applyControllerModelPreset(
+        model: ControllerModel,
+        profiles: List<ProfileWithElements>
+    ) {
+        val active = profiles.firstOrNull { it.profile.isActive }
+        if (active != null && active.profile.layoutType == ProfileLayoutType.CUSTOM.name) {
+            // Preserve user's custom dragged positions when switching console model skins
+            return
+        }
+
+        val targetLayout = if (model.topology == StickTopology.CLASSIC_DPAD) {
+            ProfileLayoutType.COMPACT_DPAD.name
+        } else {
+            ProfileLayoutType.DUAL_STICK_CONSOLE.name
+        }
+        val target = profiles.firstOrNull { it.profile.layoutType == targetLayout }
+            ?: profiles.firstOrNull()
+            ?: return
+
+        val updatedProfile = target.profile.copy(
+            buttonColorHex = model.accentHex,
+            showRightStick = model.topology != StickTopology.CLASSIC_DPAD,
+            updatedAt = System.currentTimeMillis()
+        )
+        val newElements = DefaultProfilePresets.elementsForModel(model, target.profile.id)
+        dao.saveProfileWithElements(updatedProfile, newElements)
+        dao.setActiveProfile(target.profile.id)
     }
 
     suspend fun saveProfile(
@@ -53,16 +85,20 @@ class ControllerRepository(private val dao: ControllerProfileDao) {
         return dao.saveProfileWithElements(newProfile, source.elements)
     }
 
-    suspend fun restoreDefaultLayout(profile: ControllerProfileEntity) {
-        val defaults = if (profile.layoutType == "COMPACT_DPAD") {
+    suspend fun restoreDefaultLayout(
+        profile: ControllerProfileEntity,
+        model: ControllerModel = ControllerModel.PLAYTOGETHER_NEON
+    ) {
+        val defaults = if (profile.layoutType == ProfileLayoutType.COMPACT_DPAD.name) {
             DefaultProfilePresets.compactDpadElements(profile.id)
         } else {
-            DefaultProfilePresets.dualStickConsoleElements(profile.id)
+            DefaultProfilePresets.elementsForModel(model, profile.id)
         }
-        val resetProfile = if (profile.layoutType == "COMPACT_DPAD") {
+        val resetProfile = if (profile.layoutType == ProfileLayoutType.COMPACT_DPAD.name) {
             DefaultProfilePresets.defaultCompactProfile().copy(
                 id = profile.id,
                 name = profile.name,
+                buttonColorHex = if (model.topology == StickTopology.CLASSIC_DPAD) model.accentHex else DefaultProfilePresets.defaultCompactProfile().buttonColorHex,
                 isDefault = profile.isDefault,
                 isActive = profile.isActive,
                 updatedAt = System.currentTimeMillis()
@@ -71,6 +107,7 @@ class ControllerRepository(private val dao: ControllerProfileDao) {
             DefaultProfilePresets.defaultDualStickProfile().copy(
                 id = profile.id,
                 name = profile.name,
+                buttonColorHex = model.accentHex,
                 isDefault = profile.isDefault,
                 isActive = profile.isActive,
                 updatedAt = System.currentTimeMillis()

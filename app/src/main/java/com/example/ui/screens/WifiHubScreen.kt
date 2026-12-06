@@ -63,6 +63,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.ControllerMode
 import com.example.data.model.TransportConnectionState
 import com.example.data.model.TransportType
 import com.example.data.model.WifiCompanionProtocol
@@ -84,9 +85,13 @@ fun WifiHubScreen(
     val ext = LocalPlayTogetherColors.current
     val context = LocalContext.current
     val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
+    val preferredTab by viewModel.selectedWifiTab.collectAsStateWithLifecycle()
     val wifiConnected = DeviceCapabilityChecker.isWifiConnected(context)
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(preferredTab.coerceIn(0, 2)) }
+    LaunchedEffect(preferredTab) {
+        selectedTab = preferredTab.coerceIn(0, 2)
+    }
     val tabs = listOf("Game Companion", "Browser Bridge", "TV Remote")
 
     Scaffold(
@@ -139,7 +144,10 @@ fun WifiHubScreen(
                 tabs.forEachIndexed { index, title ->
                     Tab(
                         selected = selectedTab == index,
-                        onClick = { selectedTab = index },
+                        onClick = {
+                            selectedTab = index
+                            viewModel.selectWifiTab(index)
+                        },
                         text = { Text(title, maxLines = 1) },
                         modifier = Modifier.testTag("wifi_tab_$index")
                     )
@@ -149,7 +157,14 @@ fun WifiHubScreen(
             when (selectedTab) {
                 0 -> GameCompanionTab(viewModel, prefs.lastCompanionHost, prefs.lastCompanionPort, prefs.lastCompanionProtocol, onOpenController, onOpenBluetooth)
                 1 -> BrowserBridgeTab(viewModel, onOpenController)
-                2 -> TvRemoteTab(viewModel, prefs.lastTvRemoteHost)
+                2 -> TvRemoteTab(
+                    viewModel = viewModel,
+                    initialHost = prefs.lastTvRemoteHost,
+                    onOpenController = {
+                        viewModel.setControllerMode(ControllerMode.TV_REMOTE)
+                        onOpenController()
+                    }
+                )
             }
         }
     }
@@ -451,7 +466,8 @@ private fun BrowserBridgeTab(
 @Composable
 private fun TvRemoteTab(
     viewModel: PlayTogetherViewModel,
-    initialHost: String
+    initialHost: String,
+    onOpenController: () -> Unit
 ) {
     val ext = LocalPlayTogetherColors.current
     val remoteState by viewModel.tvRemoteState.collectAsStateWithLifecycle()
@@ -584,13 +600,31 @@ private fun TvRemoteTab(
                 is TransportConnectionState.Connected -> {
                     if (st.transport == TransportType.WIFI_TV_REMOTE) {
                         NeonGamingCard(accentColor = ext.verifiedGreen) {
+                            Text("Connected: ${st.peerName}", style = MaterialTheme.typography.titleMedium, color = ext.verifiedGreen)
+                            Spacer(modifier = Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text("Connected: ${st.peerName}", style = MaterialTheme.typography.titleMedium, color = ext.verifiedGreen)
-                                OutlinedButton(onClick = { viewModel.disconnectTvRemote() }) {
+                                Button(
+                                    onClick = onOpenController,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("tv_remote_open_controller_button"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.verifiedGreen,
+                                        contentColor = ext.canvas
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Gamepad, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open TV Remote")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.disconnectTvRemote() },
+                                    modifier = Modifier.height(48.dp).testTag("tv_remote_disconnect_button")
+                                ) {
                                     Text("Disconnect")
                                 }
                             }

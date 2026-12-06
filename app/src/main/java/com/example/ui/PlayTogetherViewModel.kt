@@ -14,8 +14,11 @@ import com.example.data.local.ProfileWithElements
 import com.example.data.model.CompatibilityCheckItem
 import com.example.data.model.ConnectionAvailability
 import com.example.data.model.ControllerInputState
+import com.example.data.model.ControllerMode
+import com.example.data.model.ControllerModel
 import com.example.data.model.DiagnosticLogEntry
 import com.example.data.model.DiscoveredNetworkEndpoint
+import com.example.data.model.ProfileLayoutType
 import com.example.data.model.TransportConnectionState
 import com.example.data.model.WifiCompanionProtocol
 import com.example.transport.TransportCoordinator
@@ -75,6 +78,13 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
 
     private val _compatibilityReport = MutableStateFlow<List<CompatibilityCheckItem>>(emptyList())
     val compatibilityReport: StateFlow<List<CompatibilityCheckItem>> = _compatibilityReport.asStateFlow()
+
+    private val _selectedWifiTab = MutableStateFlow(0)
+    val selectedWifiTab: StateFlow<Int> = _selectedWifiTab.asStateFlow()
+
+    fun selectWifiTab(tabIndex: Int) {
+        _selectedWifiTab.value = tabIndex.coerceIn(0, 2)
+    }
 
     val bluetoothAvailability: StateFlow<ConnectionAvailability> = combine(
         bluetoothHardware,
@@ -193,9 +203,50 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
         transport.flushNeutralState(userPreferences.value.preferredPlayerSlot)
     }
 
+    fun setControllerMode(mode: ControllerMode) {
+        flushNeutralControllerState()
+        viewModelScope.launch {
+            preferencesRepository.setControllerMode(mode)
+            val profiles = allProfiles.value
+            when (mode) {
+                ControllerMode.DUAL_STICK -> {
+                    profiles.firstOrNull {
+                        it.profile.layoutType == ProfileLayoutType.DUAL_STICK_CONSOLE.name ||
+                            it.profile.layoutType == ProfileLayoutType.CUSTOM.name
+                    }?.let { controllerRepository.setActiveProfile(it.profile.id) }
+                }
+                ControllerMode.ARCADE_DPAD -> {
+                    profiles.firstOrNull {
+                        it.profile.layoutType == ProfileLayoutType.COMPACT_DPAD.name
+                    }?.let { controllerRepository.setActiveProfile(it.profile.id) }
+                }
+                ControllerMode.TV_REMOTE -> Unit
+            }
+        }
+    }
+
+    fun setControllerModel(model: ControllerModel) {
+        flushNeutralControllerState()
+        viewModelScope.launch {
+            preferencesRepository.setControllerModel(model)
+            preferencesRepository.setControllerMode(model.defaultMode)
+            controllerRepository.applyControllerModelPreset(model, allProfiles.value)
+        }
+    }
+
     fun setActiveProfile(profileId: Long) {
+        flushNeutralControllerState()
         viewModelScope.launch {
             controllerRepository.setActiveProfile(profileId)
+            val chosen = allProfiles.value.firstOrNull { it.profile.id == profileId }?.profile
+            if (chosen != null) {
+                val targetMode = if (chosen.layoutType == ProfileLayoutType.COMPACT_DPAD.name) {
+                    ControllerMode.ARCADE_DPAD
+                } else {
+                    ControllerMode.DUAL_STICK
+                }
+                preferencesRepository.setControllerMode(targetMode)
+            }
         }
     }
 
@@ -213,7 +264,10 @@ class PlayTogetherViewModel(application: Application) : AndroidViewModel(applica
 
     fun restoreDefaultLayout(profile: ControllerProfileEntity) {
         viewModelScope.launch {
-            controllerRepository.restoreDefaultLayout(profile)
+            controllerRepository.restoreDefaultLayout(
+                profile = profile,
+                model = userPreferences.value.controllerModel
+            )
         }
     }
 

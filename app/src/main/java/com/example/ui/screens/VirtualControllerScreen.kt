@@ -6,6 +6,7 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,9 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,11 +47,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -58,14 +64,22 @@ import com.example.data.local.DefaultProfilePresets
 import com.example.data.model.ControlType
 import com.example.data.model.ControllerButtonBit
 import com.example.data.model.ControllerInputState
+import com.example.data.model.ControllerMode
+import com.example.data.model.ControllerModel
 import com.example.data.model.DpadDirection
+import com.example.data.model.StickTopology
 import com.example.data.model.TransportConnectionState
+import com.example.data.model.TransportType
 import com.example.ui.PlayTogetherViewModel
 import com.example.ui.components.AnalogJoystickControl
+import com.example.ui.components.ControllerModeSwitchDialog
+import com.example.ui.components.ControllerShellBackdrop
 import com.example.ui.components.DpadControl
 import com.example.ui.components.GamepadPillButton
 import com.example.ui.components.GamepadRoundButton
-import com.example.ui.components.StatusPill
+import com.example.ui.components.TvNavigationControllerLayout
+import com.example.ui.components.resolveFaceButtonVisual
+import com.example.ui.components.stickAccentColorFor
 import com.example.ui.theme.LocalPlayTogetherColors
 import kotlin.math.roundToInt
 
@@ -73,7 +87,9 @@ import kotlin.math.roundToInt
 fun VirtualControllerScreen(
     viewModel: PlayTogetherViewModel,
     onBack: () -> Unit,
-    onOpenCustomizer: () -> Unit
+    onOpenCustomizer: () -> Unit,
+    onOpenBluetooth: () -> Unit = {},
+    onOpenWifiHubTab: (Int) -> Unit = {}
 ) {
     val ext = LocalPlayTogetherColors.current
     val context = LocalContext.current
@@ -88,6 +104,9 @@ fun VirtualControllerScreen(
         mutableStateOf(prefs.lockLandscapeInController)
     }
     var showProfileMenu by remember { mutableStateOf(false) }
+    var showModeSwitcher by remember { mutableStateOf(false) }
+    val controllerMode = prefs.controllerMode
+    val controllerModel = prefs.controllerModel
 
     // Synchronized input state for multitouch combination
     var inputState by remember { mutableStateOf(ControllerInputState()) }
@@ -139,6 +158,47 @@ fun VirtualControllerScreen(
     val buttonAccent = Color(profile.buttonColorHex)
 
     val connected = activeTransport as? TransportConnectionState.Connected
+    val transportShortLabel = when (connected?.transport) {
+        TransportType.BLUETOOTH_HID -> "BT HID"
+        TransportType.WIFI_GAME_COMPANION -> "Wi-Fi Companion"
+        TransportType.WIFI_BROWSER_BRIDGE -> "Browser Bridge"
+        TransportType.WIFI_TV_REMOTE -> "TV Remote"
+        else -> "Local"
+    }
+    val modeBadgeColor = when {
+        connected != null && connected.isFullGamepad -> ext.verifiedGreen
+        connected != null -> ext.warningAmber
+        else -> ext.cyan
+    }
+
+    if (showModeSwitcher) {
+        ControllerModeSwitchDialog(
+            selectedMode = controllerMode,
+            selectedModel = controllerModel,
+            activeTransport = activeTransport,
+            onDismiss = { showModeSwitcher = false },
+            onSelectMode = { mode ->
+                releaseAllInputs()
+                viewModel.setControllerMode(mode)
+            },
+            onSelectModel = { model ->
+                releaseAllInputs()
+                viewModel.setControllerModel(model)
+            },
+            onSwitchToBluetooth = {
+                releaseAllInputs()
+                onOpenBluetooth()
+            },
+            onSwitchToWifiTab = { tabIndex ->
+                releaseAllInputs()
+                onOpenWifiHubTab(tabIndex)
+            },
+            onSwitchToLocalPreview = {
+                releaseAllInputs()
+                viewModel.disconnectAll()
+            }
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -151,6 +211,9 @@ fun VirtualControllerScreen(
             )
             .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
+        if (controllerMode != ControllerMode.TV_REMOTE) {
+            ControllerShellBackdrop(model = controllerModel)
+        }
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isLandscape = maxWidth >= maxHeight
             val density = LocalDensity.current
@@ -181,41 +244,109 @@ fun VirtualControllerScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit controller")
                     }
 
-                    StatusPill(
-                        label = when {
-                            connected != null && connected.isFullGamepad ->
-                                "P${prefs.preferredPlayerSlot} • ${connected.peerName}"
-                            connected != null ->
-                                "P${prefs.preferredPlayerSlot} • ${connected.transport.displayName}"
-                            else -> "P${prefs.preferredPlayerSlot} • Local Preview (Not Connected)"
-                        },
-                        color = when {
-                            connected != null && connected.isFullGamepad -> ext.verifiedGreen
-                            connected != null -> ext.warningAmber
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    Surface(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showModeSwitcher = true }
+                            .testTag("controller_mode_switch_button"),
+                        shape = RoundedCornerShape(999.dp),
+                        color = modeBadgeColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, modeBadgeColor.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SwapHoriz,
+                                contentDescription = "Switch controller mode",
+                                tint = modeBadgeColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            val modeChipLabel = if (controllerMode == ControllerMode.TV_REMOTE) {
+                                controllerMode.shortLabel
+                            } else {
+                                controllerModel.shortLabel
+                            }
+                            Text(
+                                text = "P${prefs.preferredPlayerSlot} • $modeChipLabel • $transportShortLabel",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = modeBadgeColor,
+                                maxLines = 1
+                            )
                         }
-                    )
+                    }
 
                     Box {
                         IconButton(
                             onClick = { showProfileMenu = true },
                             modifier = Modifier.size(48.dp).testTag("controller_profile_menu_button")
                         ) {
-                            Icon(Icons.Default.Tune, contentDescription = "Switch profile or customize")
+                            Icon(Icons.Default.Tune, contentDescription = "Switch mode, profile or customize")
                         }
                         DropdownMenu(
                             expanded = showProfileMenu,
                             onDismissRequest = { showProfileMenu = false }
                         ) {
-                            allProfiles.forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text("Switch Connection / Mode...") },
+                                onClick = {
+                                    showProfileMenu = false
+                                    showModeSwitcher = true
+                                }
+                            )
+                            HorizontalDivider()
+                            ControllerMode.entries.forEach { mode ->
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            if (item.profile.id == profile.id) "✓ ${item.profile.name}" else item.profile.name
+                                            if (mode == controllerMode) "✓ Mode: ${mode.shortLabel}" else "Mode: ${mode.shortLabel}"
                                         )
                                     },
                                     onClick = {
                                         showProfileMenu = false
+                                        releaseAllInputs()
+                                        viewModel.setControllerMode(mode)
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            ControllerModel.entries.forEach { model ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (model == controllerModel && controllerMode != ControllerMode.TV_REMOTE) {
+                                                "✓ Model: ${model.displayName}"
+                                            } else {
+                                                "Model: ${model.displayName}"
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        showProfileMenu = false
+                                        releaseAllInputs()
+                                        viewModel.setControllerModel(model)
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            allProfiles.forEach { item ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (item.profile.id == profile.id && controllerMode != ControllerMode.TV_REMOTE) {
+                                                "✓ ${item.profile.name}"
+                                            } else {
+                                                item.profile.name
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        showProfileMenu = false
+                                        releaseAllInputs()
                                         viewModel.setActiveProfile(item.profile.id)
                                     }
                                 )
@@ -269,11 +400,38 @@ fun VirtualControllerScreen(
                 )
             }
 
-            if (isLandscape) {
-                // Full-screen customizable landscape layout
-                elements.filter { el ->
-                    el.visible && (el.controlType != ControlType.RIGHT_STICK.name || profile.showRightStick)
-                }.forEach { el ->
+            if (controllerMode == ControllerMode.TV_REMOTE) {
+                TvNavigationControllerLayout(
+                    buttonAccent = buttonAccent,
+                    opacity = profile.buttonOpacity,
+                    hapticsEnabled = prefs.hapticsEnabled,
+                    onDpadChange = { dir -> updateInput { it.copy(dpad = dir) } },
+                    onButtonChange = { bit, pressed ->
+                        updateInput { cur ->
+                            val mask = if (pressed) cur.buttonMask or bit else cur.buttonMask and bit.inv()
+                            cur.copy(buttonMask = mask)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 84.dp)
+                )
+            } else if (isLandscape) {
+                // Full-screen customizable landscape layout filtered by controllerMode
+                val visibleElements = if (controllerMode == ControllerMode.ARCADE_DPAD) {
+                    elements.filter { el ->
+                        el.visible &&
+                            el.controlType != ControlType.LEFT_STICK.name &&
+                            el.controlType != ControlType.RIGHT_STICK.name &&
+                            el.controlType != ControlType.L2.name &&
+                            el.controlType != ControlType.R2.name
+                    }
+                } else {
+                    elements.filter { el ->
+                        el.visible && (el.controlType != ControlType.RIGHT_STICK.name || profile.showRightStick)
+                    }
+                }
+                visibleElements.forEach { el ->
                     val type = runCatching { ControlType.valueOf(el.controlType) }.getOrNull() ?: return@forEach
                     val controlSizeDp = when (type) {
                         ControlType.LEFT_STICK, ControlType.RIGHT_STICK -> (profile.joystickSizeDp * el.scale).dp
@@ -297,6 +455,7 @@ fun VirtualControllerScreen(
                     RenderPositionedControl(
                         type = type,
                         element = el,
+                        controllerModel = controllerModel,
                         sizeDp = controlSizeDp,
                         heightDp = controlHeightDp,
                         buttonAccent = buttonAccent,
@@ -318,6 +477,8 @@ fun VirtualControllerScreen(
             } else {
                 // Ergonomic Portrait fallback layout
                 PortraitControllerLayout(
+                    controllerMode = controllerMode,
+                    controllerModel = controllerModel,
                     profileColor = buttonAccent,
                     opacity = profile.buttonOpacity,
                     deadZone = profile.deadZonePercent,
@@ -334,7 +495,7 @@ fun VirtualControllerScreen(
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 64.dp, bottom = 16.dp, start = 14.dp, end = 14.dp)
+                        .padding(top = 84.dp, bottom = 16.dp, start = 14.dp, end = 14.dp)
                 )
             }
         }
@@ -345,6 +506,7 @@ fun VirtualControllerScreen(
 private fun RenderPositionedControl(
     type: ControlType,
     element: ControlElementEntity,
+    controllerModel: ControllerModel,
     sizeDp: androidx.compose.ui.unit.Dp,
     heightDp: androidx.compose.ui.unit.Dp,
     buttonAccent: Color,
@@ -358,11 +520,12 @@ private fun RenderPositionedControl(
     onButtonChange: (Int, Boolean) -> Unit
 ) {
     val ext = LocalPlayTogetherColors.current
+    val modelAccent = Color(controllerModel.accentHex)
     when (type) {
         ControlType.LEFT_STICK -> AnalogJoystickControl(
             label = "L",
             sizeDp = sizeDp,
-            accentColor = ext.cyan,
+            accentColor = stickAccentColorFor(isLeft = true, model = controllerModel, ext = ext),
             opacity = opacity,
             deadZonePercent = deadZone,
             onMove = onLeftStickMove,
@@ -371,7 +534,7 @@ private fun RenderPositionedControl(
         ControlType.RIGHT_STICK -> AnalogJoystickControl(
             label = "R",
             sizeDp = sizeDp,
-            accentColor = ext.neonPurple,
+            accentColor = stickAccentColorFor(isLeft = false, model = controllerModel, ext = ext),
             opacity = opacity,
             deadZonePercent = deadZone,
             onMove = onRightStickMove,
@@ -379,55 +542,34 @@ private fun RenderPositionedControl(
         )
         ControlType.DPAD -> DpadControl(
             sizeDp = sizeDp,
-            accentColor = ext.electricBlue,
+            accentColor = modelAccent,
             opacity = opacity,
             hapticsEnabled = hapticsEnabled,
             onDirectionChanged = onDpadChange,
             modifier = modifier.testTag("ctrl_dpad")
         )
-        ControlType.BTN_A -> GamepadRoundButton(
-            label = "A",
-            sizeDp = sizeDp,
-            accentColor = ext.verifiedGreen,
-            opacity = opacity,
-            hapticsEnabled = hapticsEnabled,
-            onPressedChange = { onButtonChange(ControllerButtonBit.A, it) },
-            modifier = modifier.testTag("ctrl_btn_a")
-        )
-        ControlType.BTN_B -> GamepadRoundButton(
-            label = "B",
-            sizeDp = sizeDp,
-            accentColor = ext.errorCoral,
-            opacity = opacity,
-            hapticsEnabled = hapticsEnabled,
-            onPressedChange = { onButtonChange(ControllerButtonBit.B, it) },
-            modifier = modifier.testTag("ctrl_btn_b")
-        )
-        ControlType.BTN_X -> GamepadRoundButton(
-            label = "X",
-            sizeDp = sizeDp,
-            accentColor = buttonAccent,
-            opacity = opacity,
-            hapticsEnabled = hapticsEnabled,
-            onPressedChange = { onButtonChange(ControllerButtonBit.X, it) },
-            modifier = modifier.testTag("ctrl_btn_x")
-        )
-        ControlType.BTN_Y -> GamepadRoundButton(
-            label = "Y",
-            sizeDp = sizeDp,
-            accentColor = ext.warningAmber,
-            opacity = opacity,
-            hapticsEnabled = hapticsEnabled,
-            onPressedChange = { onButtonChange(ControllerButtonBit.Y, it) },
-            modifier = modifier.testTag("ctrl_btn_y")
-        )
+        ControlType.BTN_A, ControlType.BTN_B, ControlType.BTN_X, ControlType.BTN_Y -> {
+            val visual = resolveFaceButtonVisual(type, controllerModel, buttonAccent, ext)
+            val bit = ControllerButtonBit.fromControlType(type) ?: return
+            GamepadRoundButton(
+                label = visual.label,
+                sizeDp = sizeDp,
+                accentColor = visual.accentColor,
+                opacity = opacity,
+                hapticsEnabled = hapticsEnabled,
+                onPressedChange = { onButtonChange(bit, it) },
+                modifier = modifier.testTag("ctrl_${type.name.lowercase()}"),
+                glyph = visual.glyph,
+                containerColor = visual.containerColor
+            )
+        }
         else -> {
             val bit = ControllerButtonBit.fromControlType(type) ?: return
             GamepadPillButton(
-                label = type.label,
+                label = controllerModel.buttonLabelFor(type),
                 widthDp = sizeDp,
                 heightDp = heightDp,
-                accentColor = buttonAccent,
+                accentColor = modelAccent,
                 opacity = opacity,
                 hapticsEnabled = hapticsEnabled,
                 onPressedChange = { onButtonChange(bit, it) },
@@ -439,6 +581,8 @@ private fun RenderPositionedControl(
 
 @Composable
 private fun PortraitControllerLayout(
+    controllerMode: ControllerMode,
+    controllerModel: ControllerModel,
     profileColor: Color,
     opacity: Float,
     deadZone: Int,
@@ -451,6 +595,16 @@ private fun PortraitControllerLayout(
     modifier: Modifier = Modifier
 ) {
     val ext = LocalPlayTogetherColors.current
+    val modelAccent = Color(controllerModel.accentHex)
+    val showSticks = controllerMode == ControllerMode.DUAL_STICK &&
+        controllerModel.topology != StickTopology.CLASSIC_DPAD
+    val isSymmetrical = controllerModel.topology == StickTopology.SYMMETRICAL
+
+    val aVisual = resolveFaceButtonVisual(ControlType.BTN_A, controllerModel, profileColor, ext)
+    val bVisual = resolveFaceButtonVisual(ControlType.BTN_B, controllerModel, profileColor, ext)
+    val xVisual = resolveFaceButtonVisual(ControlType.BTN_X, controllerModel, profileColor, ext)
+    val yVisual = resolveFaceButtonVisual(ControlType.BTN_Y, controllerModel, profileColor, ext)
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.SpaceBetween,
@@ -462,48 +616,82 @@ private fun PortraitControllerLayout(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GamepadPillButton("L2", 64.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.L2, it) })
-                GamepadPillButton("L1", 64.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.L1, it) })
+                if (showSticks) {
+                    GamepadPillButton(controllerModel.l2Label, 64.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.L2, it) })
+                }
+                GamepadPillButton(controllerModel.l1Label, 64.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.L1, it) })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GamepadPillButton("R1", 64.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.R1, it) })
-                GamepadPillButton("R2", 64.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.R2, it) })
+                GamepadPillButton(controllerModel.r1Label, 64.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.R1, it) })
+                if (showSticks) {
+                    GamepadPillButton(controllerModel.r2Label, 64.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.R2, it) })
+                }
             }
         }
 
         // System pills
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            GamepadPillButton("Select", 74.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.SELECT, it) })
-            GamepadPillButton("Menu", 74.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.MENU, it) })
-            GamepadPillButton("Start", 74.dp, 48.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.START, it) })
+            GamepadPillButton(controllerModel.selectLabel, 76.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.SELECT, it) })
+            GamepadPillButton(controllerModel.menuLabel, 76.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.MENU, it) })
+            GamepadPillButton(controllerModel.startLabel, 76.dp, 48.dp, modelAccent, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.START, it) })
         }
 
-        // Main sticks row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            AnalogJoystickControl("L", 136.dp, ext.cyan, opacity, deadZone, onLeftStickMove)
-            if (showRightStick) {
-                AnalogJoystickControl("R", 124.dp, ext.neonPurple, opacity, deadZone, onRightStickMove)
-            }
-        }
-
-        // D-Pad + ABXY row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            DpadControl(136.dp, ext.electricBlue, opacity, hapticsEnabled, onDpadChange)
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                GamepadRoundButton("Y", 58.dp, ext.warningAmber, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.Y, it) })
-                Row(horizontalArrangement = Arrangement.spacedBy(34.dp)) {
-                    GamepadRoundButton("X", 58.dp, profileColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.X, it) })
-                    GamepadRoundButton("B", 58.dp, ext.errorCoral, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.B, it) })
+        if (isSymmetrical && showSticks) {
+            // PlayStation ergonomics: D-Pad + Face Symbols above symmetrical sticks
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DpadControl(136.dp, modelAccent, opacity, hapticsEnabled, onDpadChange)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    GamepadRoundButton(yVisual.label, 58.dp, yVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.Y, it) }, glyph = yVisual.glyph, containerColor = yVisual.containerColor)
+                    Row(horizontalArrangement = Arrangement.spacedBy(34.dp)) {
+                        GamepadRoundButton(xVisual.label, 58.dp, xVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.X, it) }, glyph = xVisual.glyph, containerColor = xVisual.containerColor)
+                        GamepadRoundButton(bVisual.label, 58.dp, bVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.B, it) }, glyph = bVisual.glyph, containerColor = bVisual.containerColor)
+                    }
+                    GamepadRoundButton(aVisual.label, 58.dp, aVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.A, it) }, glyph = aVisual.glyph, containerColor = aVisual.containerColor)
                 }
-                GamepadRoundButton("A", 58.dp, ext.verifiedGreen, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.A, it) })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AnalogJoystickControl("L", 132.dp, stickAccentColorFor(true, controllerModel, ext), opacity, deadZone, onLeftStickMove)
+                if (showRightStick) {
+                    AnalogJoystickControl("R", 132.dp, stickAccentColorFor(false, controllerModel, ext), opacity, deadZone, onRightStickMove)
+                }
+            }
+        } else {
+            // Asymmetrical (Xbox / Switch / Neon) or stickless (Retro SNES / Arcade)
+            if (showSticks) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AnalogJoystickControl("L", 136.dp, stickAccentColorFor(true, controllerModel, ext), opacity, deadZone, onLeftStickMove)
+                    if (showRightStick) {
+                        AnalogJoystickControl("R", 124.dp, stickAccentColorFor(false, controllerModel, ext), opacity, deadZone, onRightStickMove)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DpadControl(136.dp, modelAccent, opacity, hapticsEnabled, onDpadChange)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    GamepadRoundButton(yVisual.label, 58.dp, yVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.Y, it) }, glyph = yVisual.glyph, containerColor = yVisual.containerColor)
+                    Row(horizontalArrangement = Arrangement.spacedBy(34.dp)) {
+                        GamepadRoundButton(xVisual.label, 58.dp, xVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.X, it) }, glyph = xVisual.glyph, containerColor = xVisual.containerColor)
+                        GamepadRoundButton(bVisual.label, 58.dp, bVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.B, it) }, glyph = bVisual.glyph, containerColor = bVisual.containerColor)
+                    }
+                    GamepadRoundButton(aVisual.label, 58.dp, aVisual.accentColor, opacity, hapticsEnabled, { onButtonChange(ControllerButtonBit.A, it) }, glyph = aVisual.glyph, containerColor = aVisual.containerColor)
+                }
             }
         }
     }
