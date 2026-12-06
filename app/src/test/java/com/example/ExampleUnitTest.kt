@@ -96,7 +96,9 @@ class ExampleUnitTest {
             override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
             override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
         })
-        val serverCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+        val serverCtx = (java.security.Security.getProvider("SunJSSE")
+            ?.let { javax.net.ssl.SSLContext.getInstance("TLS", it) }
+            ?: javax.net.ssl.SSLContext.getInstance("TLS")).apply {
             init(serverKmf.keyManagers, trustAll, java.security.SecureRandom())
         }
 
@@ -109,6 +111,7 @@ class ExampleUnitTest {
             try {
                 val accepted = serverSocket.accept() as javax.net.ssl.SSLSocket
                 accepted.use { s ->
+                    s.soTimeout = 5000
                     s.startHandshake()
                     val b = s.inputStream.read()
                     assertEquals(0x42, b)
@@ -122,12 +125,20 @@ class ExampleUnitTest {
         }
         serverThread.start()
 
-        val clientSock = clientCtx.socketFactory.createSocket("127.0.0.1", serverSocket.localPort) as javax.net.ssl.SSLSocket
+        val clientSock = (clientCtx.socketFactory.createSocket() as javax.net.ssl.SSLSocket).apply {
+            connect(java.net.InetSocketAddress("127.0.0.1", serverSocket.localPort), 3000)
+        }
         clientSock.use { s ->
+            s.soTimeout = 5000
             s.startHandshake()
             s.outputStream.write(0x42)
             s.outputStream.flush()
-            assertEquals(0x43, s.inputStream.read())
+            try {
+                assertEquals(0x43, s.inputStream.read())
+            } catch (t: Throwable) {
+                serverThread.join(2000)
+                throw AssertionError("Client read failed: ${t.message}; serverError=${serverError.get()}", t)
+            }
 
             val localCert = s.session.localCertificates?.firstOrNull() as? java.security.cert.X509Certificate
             val remoteCert = s.session.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate
@@ -154,5 +165,20 @@ class ExampleUnitTest {
         serverSocket.close()
         serverError.get()?.let { throw AssertionError("Server mTLS handshake failed", it) }
         assertEquals(clientIdentity.certificate, serverSeenClientCert.get())
+    }
+
+    @Test
+    fun `tv remote loopback mTLS with conscrypt provider`() {
+        val conscryptProvider = Class.forName("org.conscrypt.OpenSSLProvider")
+            .getDeclaredConstructor()
+            .newInstance() as java.security.Provider
+        val pos = java.security.Security.insertProviderAt(conscryptProvider, 1)
+        try {
+            `tv remote loopback mTLS delivers client cert and matches pairing secret`()
+        } finally {
+            if (pos != -1) {
+                java.security.Security.removeProvider(conscryptProvider.name)
+            }
+        }
     }
 }
